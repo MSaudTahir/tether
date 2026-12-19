@@ -181,6 +181,7 @@ One shared core holds all the logic; each platform gets a thin native UI on top 
 | [`macos/`](macos/) | SwiftUI app with Liquid Glass. |
 | [`linux/`](linux/) | GTK4 + libadwaita app in Rust. |
 | [`windows/`](windows/) | WinUI 3 app in C#. |
+| [`gpui/`](gpui/) | Prototype, not released: Tether's own mirror view, drawn with GPUI from the core's scrcpy client (`core/src/client.rs`). See its README. |
 | [`helper/`](helper/) | A tiny program that runs on the phone (via `app_process`, nothing installed) to list apps with their icons, use the clipboard, and run notification actions with Buddy's help. The core embeds the built `helper.dex`. |
 | [`buddy/`](buddy/) | Tether Buddy, the optional companion app (a notification listener). The core embeds the built `buddy.apk`. |
 | [`icon/`](icon/) | The app icon and the script that draws it (`swift icon/make_icon.swift icon/icon.png`). |

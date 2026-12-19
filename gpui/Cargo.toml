@@ -1,0 +1,19 @@
+[package]
+name = "tether-gpui"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Prototype: Tether's own mirror view, drawn with GPUI instead of scrcpy's window"
+publish = false
+
+[dependencies]
+tether-core = { path = "../core", features = ["client"] }
+gpui = "0.3"
+image = { version = "0.25", default-features = false }
+smallvec = "1"
+# font-kit: the real text system on macOS (without it no text is drawn). runtime_shaders: Metal
+# compiles GPUI's shaders at startup, so building doesn't need Xcode's separate Metal Toolchain.
+gpui_platform = { version = "0.3", features = ["font-kit", "runtime_shaders"] }
+
+[profile.release]
+lto = "thin"

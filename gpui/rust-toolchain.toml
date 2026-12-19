@@ -1,0 +1,3 @@
+# GPUI needs a newer Rust than the rest of Tether; rustup installs this one for this folder only.
+[toolchain]
+channel = "1.100.1"

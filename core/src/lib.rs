@@ -5,6 +5,8 @@
 mod adb;
 mod apps;
 mod buddy;
+#[cfg(feature = "client")]
+pub mod client;
 mod files;
 mod notifications;
 mod photos;
@@ -684,6 +686,37 @@ impl Core {
         for session in self.sessions.lock().unwrap().drain(..) {
             session.stop();
         }
+    }
+}
+
+#[cfg(feature = "client")]
+impl Core {
+    /// Starts Tether's own scrcpy client for a phone (prototype): video frames go to `on_event`.
+    /// Needs the scrcpy-server that comes with the scrcpy in use, and that it's the version the
+    /// client speaks.
+    pub fn start_client(&self, serial: &str, max_size: u32, on_event: impl Fn(client::Event) + Send + 'static) -> Result<client::Client> {
+        let scrcpy = PathBuf::from(self.scrcpy_path().ok_or_else(|| CoreError::Failed("scrcpy isn't installed. Open Setup.".into()))?);
+        let dir = scrcpy.parent().map(PathBuf::from).unwrap_or_default();
+        // Next to scrcpy (Tether's download, Windows), or in share/ (Homebrew, Linux packages).
+        let server = [dir.join("scrcpy-server"), dir.join("../share/scrcpy/scrcpy-server")]
+            .into_iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| CoreError::Failed("Can't find scrcpy-server next to scrcpy.".into()))?;
+        let version = self.scrcpy_version_of(&scrcpy);
+        if version.as_deref().is_some_and(|v| v != client::SERVER_VERSION) {
+            return Err(CoreError::Failed(format!(
+                "Tether's client speaks scrcpy {}, but scrcpy {} is in use.",
+                client::SERVER_VERSION,
+                version.unwrap_or_default()
+            )));
+        }
+        client::Client::start(self.adb()?, serial, &server.to_string_lossy(), max_size, on_event)
+    }
+
+    fn scrcpy_version_of(&self, scrcpy: &std::path::Path) -> Option<String> {
+        let out = util::output({ let mut c = util::command(&scrcpy.to_string_lossy()); c.arg("--version"); c }, std::time::Duration::from_secs(10)).ok()?;
+        let text = util::text(&out.stdout);
+        text.split_whitespace().nth(1).map(str::to_string)
     }
 }
 

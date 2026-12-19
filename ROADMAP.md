@@ -48,6 +48,11 @@ Roughly in order:
 2. **Universal macOS build** (Intel and Apple Silicon).
 3. **Tether's own mirror view**: implement scrcpy's client side (video decoding, input) in the core
    so the phone can show in native windows (rounded corners, glass/Mica) or inside the main window.
+   A GPUI prototype is in [`gpui/`](gpui/): the core's scrcpy client decodes the video (OpenH264)
+   and sends input; on macOS it runs at 60 fps at 720×1600 with about a quarter of a CPU core.
+4. **A full desktop experience**: Tether's GPUI client and scrcpy running the phone as a desktop,
+   with apps on a large virtual display (Android's desktop mode) shown in one Tether window,
+   along with Tether's own taskbar, app launcher and notifications. Builds on item 3.
 
 ## Ideas
 
