@@ -173,13 +173,16 @@ static class Dialogs
     }
 }
 
-/// Lets the user pick which adb to use; saves immediately.
+/// Lets the user pick which adb to use; saves immediately. Also shows adb's status and can restart
+/// its server, e.g. when it stopped seeing phones.
 sealed class AdbPicker : StackPanel
 {
     static readonly Dictionary<string, string> Names = new() { ["studio"] = "Android Studio", ["system"] = "System", ["bundled"] = "Bundled with scrcpy" };
     readonly AppModel model = AppModel.Shared;
     readonly RadioButtons choices = new();
     readonly List<string> values = [];
+    readonly TextBlock status = Dialogs.Note("Checking…");
+    readonly Button restart = new() { Content = "Restart adb" };
 
     public AdbPicker()
     {
@@ -192,7 +195,50 @@ sealed class AdbPicker : StackPanel
         {
             if (choices.SelectedIndex >= 0 && values[choices.SelectedIndex] != model.Config.adb) Set(values[choices.SelectedIndex]);
         };
+        Children.Add(status);
+        ToolTipService.SetToolTip(restart, "Stop and start adb's server, e.g. if phones stopped showing up");
+        restart.Click += (_, _) => AskRestart();
+        Children.Add(restart);
         Render();
+    }
+
+    /// Restarting adb drops every scrcpy connection, so ask first when windows are open. Settings is
+    /// already a dialog and WinUI shows one at a time, so the question is a flyout on the button.
+    void AskRestart()
+    {
+        var open = model.Core.OpenWindows();
+        if (open == 0) { _ = Restart(); return; }
+        var flyout = new Flyout();
+        var confirm = new Button { Content = "Restart", Style = Dialogs.Resource<Style>("AccentButtonStyle") };
+        confirm.Click += (_, _) => { flyout.Hide(); _ = Restart(); };
+        var panel = new StackPanel { Spacing = 8, MaxWidth = 280 };
+        panel.Children.Add(new TextBlock { Text = $"This closes {(open == 1 ? "1 open window" : $"{open} open windows")} (mirrors and apps).", TextWrapping = TextWrapping.Wrap });
+        panel.Children.Add(confirm);
+        flyout.Content = panel;
+        flyout.ShowAt(restart);
+    }
+
+    async Task Restart()
+    {
+        restart.IsEnabled = false;
+        status.Text = "Restarting…";
+        try
+        {
+            await Task.Run(model.Core.RestartAdb);
+            await model.RefreshDevices();
+        }
+        catch (Exception e) { status.Text = e.Message; restart.IsEnabled = true; return; }
+        restart.IsEnabled = true;
+        await CheckStatus();
+    }
+
+    async Task CheckStatus()
+    {
+        status.Text = "Checking…";
+        var result = await Task.Run(model.Core.AdbStatus);
+        if (result.error is { } error) { status.Text = error; return; }
+        var devices = $"{result.devices} device{(result.devices == 1 ? "" : "s")}";
+        status.Text = string.Join(" · ", new[] { "Status: running", devices, result.version }.Where(p => p != null));
     }
 
     void Render()
@@ -205,6 +251,7 @@ sealed class AdbPicker : StackPanel
             Add(candidate.source, Names.GetValueOrDefault(candidate.source, candidate.source), candidate.path);
         if (!values.Contains(current)) Add(current, "Custom", current);
         choices.SelectedIndex = values.IndexOf(current);
+        _ = CheckStatus();
     }
 
     void Add(string value, string title, string? path)
@@ -216,5 +263,5 @@ sealed class AdbPicker : StackPanel
         choices.Items.Add(item);
     }
 
-    void Set(string choice) => model.Save(model.Config with { adb = choice });
+    void Set(string choice) { model.Save(model.Config with { adb = choice }); _ = CheckStatus(); }
 }

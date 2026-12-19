@@ -7,7 +7,7 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 use tether_core::*;
 
-use crate::model::Model;
+use crate::model::{off_main, Model};
 
 /// Shows the app window size; opens a popover to change it.
 pub fn window_size_button(model: &Rc<Model>) -> gtk::MenuButton {
@@ -294,11 +294,27 @@ pub fn show_settings(model: &Rc<Model>, window: &impl IsA<gtk::Widget>) {
     dialog.present(Some(window));
 }
 
-/// Lets the user pick which adb to use; saves immediately.
+/// Lets the user pick which adb to use; saves immediately. Also shows adb's status and can restart
+/// its server, e.g. when it stopped seeing phones.
 pub fn adb_picker(model: &Rc<Model>) -> gtk::ListBox {
     let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
+    let status = adw::ActionRow::builder().title("Status").subtitle("Checking…").build();
+    let restart = button_row("Restart adb");
+    restart.set_tooltip_text(Some("Stop and start adb's server, e.g. if phones stopped showing up"));
+
+    let render_status = {
+        let (model, status) = (model.clone(), status.clone());
+        move || {
+            status.set_subtitle("Checking…");
+            let (core, status) = (model.core.clone(), status.clone());
+            glib::spawn_future_local(async move {
+                let result = off_main(move || core.adb_status()).await;
+                status.set_subtitle(&adb_status_text(&result));
+            });
+        }
+    };
     let render = {
-        let (model, list) = (model.clone(), list.clone());
+        let (model, list, status, restart, render_status) = (model.clone(), list.clone(), status.clone(), restart.clone(), render_status.clone());
         move || {
             list.remove_all();
             let current = model.config.borrow().adb.clone();
@@ -332,10 +348,9 @@ pub fn adb_picker(model: &Rc<Model>) -> gtk::ListBox {
             }
             let other = button_row("Choose Another adb…");
             list.append(&other);
-            let model = model.clone();
-            let list = list.clone();
+            let (model2, list2) = (model.clone(), list.clone());
             other.connect_activated(move |_| {
-                let (model, list) = (model.clone(), list.clone());
+                let (model, list) = (model2.clone(), list2.clone());
                 glib::spawn_future_local(async move {
                     if let Some(path) = pick_file("Choose adb", list.root().and_downcast::<gtk::Window>().as_ref()).await {
                         model.update_config(|c| c.adb = path);
@@ -344,6 +359,9 @@ pub fn adb_picker(model: &Rc<Model>) -> gtk::ListBox {
                     }
                 });
             });
+            list.append(&status);
+            list.append(&restart);
+            render_status();
         }
     };
     let refresh = gio::SimpleAction::new("refresh", None);
@@ -354,8 +372,50 @@ pub fn adb_picker(model: &Rc<Model>) -> gtk::ListBox {
     let actions = gio::SimpleActionGroup::new();
     actions.add_action(&refresh);
     list.insert_action_group("adb", Some(&actions));
+    {
+        let (model, render_status) = (model.clone(), render_status.clone());
+        restart.connect_activated(move |row| {
+            let do_restart = {
+                let (model, restart, render_status) = (model.clone(), row.clone(), render_status.clone());
+                move || {
+                    restart.set_sensitive(false);
+                    restart.set_subtitle("Restarting…");
+                    let (core, model, restart, render_status) = (model.core.clone(), model.clone(), restart.clone(), render_status.clone());
+                    glib::spawn_future_local(async move {
+                        if let Err(e) = off_main(move || core.restart_adb()).await {
+                            model.alert(&e.to_string());
+                        } else {
+                            model.refresh_devices().await;
+                        }
+                        restart.set_sensitive(true);
+                        restart.set_subtitle("");
+                        render_status();
+                    });
+                }
+            };
+            // Restarting adb drops every scrcpy connection, so ask first when windows are open.
+            match model.core.open_windows() {
+                0 => do_restart(),
+                n => {
+                    let windows = if n == 1 { "1 open window".to_string() } else { format!("{n} open windows") };
+                    crate::device::confirm(row, "Restart adb?", &format!("This closes {windows} (mirrors and apps)."), "Restart", do_restart);
+                }
+            }
+        });
+    }
     render();
     list
+}
+
+fn adb_status_text(status: &AdbStatus) -> String {
+    if let Some(error) = &status.error {
+        return error.clone();
+    }
+    let devices = format!("{} device{}", status.devices, if status.devices == 1 { "" } else { "s" });
+    match &status.version {
+        Some(version) => format!("Running · {devices} · {version}"),
+        None => format!("Running · {devices}"),
+    }
 }
 
 async fn pick_file(title: &str, window: Option<&gtk::Window>) -> Option<String> {

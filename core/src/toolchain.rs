@@ -149,7 +149,7 @@ fn asset_platform() -> Option<&'static str> {
 
 fn android_sdk_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> =
-        ["ANDROID_HOME", "ANDROID_SDK_ROOT"].iter().filter_map(|v| std::env::var_os(v)).map(PathBuf::from).collect();
+        ["ANDROID_HOME", "ANDROID_SDK_ROOT"].iter().filter_map(std::env::var_os).map(PathBuf::from).collect();
     if cfg!(target_os = "macos") {
         dirs.extend(home().map(|h| h.join("Library/Android/sdk")));
     } else if cfg!(windows) {

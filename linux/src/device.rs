@@ -22,7 +22,7 @@ pub struct DevicePage {
     photos_box: gtk::Box,
     /// What the photo grid shows, so it's only rebuilt when that changes.
     shown_photos: RefCell<Option<Vec<Photo>>>,
-    files_header: gtk::Box,
+    files_header: gtk::FlowBox,
     files_state: gtk::Stack,
     files_error: adw::StatusPage,
     files_list: gtk::ListBox,
@@ -87,7 +87,7 @@ impl DevicePage {
         tabs.add_named(&notifications_box, Some("notifications"));
         let photos_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
         tabs.add_named(&photos_box, Some("photos"));
-        let files_header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let files_header = flows(20);
         let files_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).valign(gtk::Align::Start).build();
         let files_error = adw::StatusPage::builder().icon_name("folder-symbolic").title("Can't Open This Folder").build();
         let files_state = gtk::Stack::builder().vhomogeneous(false).build();
@@ -232,7 +232,7 @@ impl DevicePage {
             let subtitle = gtk::Label::builder().label(format!("{} · Android {}", info.model, info.android)).xalign(0.0).css_classes(["title-4", "dim-label"]).build();
             card.append(&subtitle);
         }
-        let pills = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let pills = flows(6);
         if let Some(info) = info {
             let charging = info.power.starts_with("charging") || info.power.starts_with("full");
             let icon = if charging { "battery-full-charging-symbolic" } else { "battery-good-symbolic" };
@@ -242,7 +242,7 @@ impl DevicePage {
         pills.append(&pill("tag-symbolic", &device.short_serial));
         card.append(&pills);
 
-        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let buttons = flows(4);
         buttons.set_margin_top(8);
         let mirror = labeled_button("view-mirror-symbolic", "Mirror Screen");
         mirror.add_css_class("suggested-action");
@@ -883,6 +883,19 @@ fn card() -> gtk::Box {
     gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(10).css_classes(["card", "tether-card"]).build()
 }
 
+/// A row of widgets that wraps onto more lines when the window is narrow, with at most `per_line`
+/// on a line.
+fn flows(per_line: u32) -> gtk::FlowBox {
+    gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .orientation(gtk::Orientation::Horizontal)
+        .max_children_per_line(per_line)
+        .column_spacing(6)
+        .row_spacing(6)
+        .valign(gtk::Align::Start)
+        .build()
+}
+
 fn pill(icon: &str, text: &str) -> gtk::Widget {
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     content.append(&gtk::Image::from_icon_name(icon));
@@ -1009,7 +1022,7 @@ fn confirm_delete(anchor: &impl IsA<gtk::Widget>, model: &Rc<Model>, item: &Phon
 }
 
 /// Asks before something that can't be undone.
-fn confirm(anchor: &impl IsA<gtk::Widget>, heading: &str, body: &str, action: &str, done: impl Fn() + 'static) {
+pub(crate) fn confirm(anchor: &impl IsA<gtk::Widget>, heading: &str, body: &str, action: &str, done: impl Fn() + 'static) {
     let dialog = adw::AlertDialog::new(Some(heading), Some(body));
     dialog.add_responses(&[("cancel", "Cancel"), ("ok", action)]);
     dialog.set_response_appearance("ok", adw::ResponseAppearance::Destructive);

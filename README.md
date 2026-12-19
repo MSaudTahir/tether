@@ -23,7 +23,8 @@ A small desktop app for using your Android phone from your computer, built on
   uninstall it.
 - **Photos**: the newest photos and videos from the camera and screenshots; click to open, or download.
 - **USB or Wi-Fi**: pair over Wi-Fi with a pairing code (Android 11+), or switch a USB-connected
-  phone to Wi-Fi with one click; Tether reconnects to it next time.
+  phone to Wi-Fi with one click; Tether reconnects to it next time. A phone connected both ways
+  shows once (as Wi-Fi).
 - **Several phones** at once.
 - **Capture Mouse** for games: the mouse acts as a real mouse on the phone (relative movement,
   pointer capture). Press Left Alt (or ⌘ / Super) to release it.
@@ -93,6 +94,11 @@ The builds aren't signed yet, so the first launch needs a click more:
 - **Capture Mouse** in app windows turns on the phone's *Force desktop mode* developer option so the
   mouse shows up on the app's display instead of the phone screen. You can turn it off again in
   Developer options. Capture Mouse itself is off each time Tether starts.
+- **Phones stopped showing up?** Settings → adb shows which adb is in use and whether its server
+  answers; **Restart adb** stops and starts it. That closes open mirrors and app windows, so Tether
+  asks first when any are open.
+- On Linux, a **narrow window** shows the phones and sections on one page and the phone on another,
+  with a back button between them; buttons wrap onto more lines.
 - **Copying the phone's clipboard** needs a phone that lets adb read it in the background; Xiaomi
   phones don't. Sending to the phone works everywhere.
 - Some phones (e.g. Xiaomi/MIUI) need **USB debugging (Security settings)** turned on before the

@@ -60,10 +60,14 @@ struct SettingsView: View {
     }
 }
 
-/// Lets the user pick which adb to use; saves immediately.
+/// Lets the user pick which adb to use; saves immediately. Also shows adb's status and can restart
+/// its server, e.g. when it stopped seeing phones.
 struct AdbPicker: View {
     @Environment(AppModel.self) private var model
     @State private var choosingFile = false
+    @State private var status: String = "Checking…"
+    @State private var restarting = false
+    @State private var confirmingRestart = 0
 
     private static let names = ["studio": "Android Studio", "system": "System", "bundled": "Bundled with scrcpy"]
 
@@ -84,10 +88,58 @@ struct AdbPicker: View {
             .pickerStyle(.radioGroup)
             .labelsHidden()
             Button("Choose Another adb…") { choosingFile = true }
+            Divider()
+            LabeledContent("Status") {
+                Text(restarting ? "Restarting…" : status)
+                    .foregroundStyle(.secondary)
+                    .truncationMode(.middle)
+                    .lineLimit(1)
+            }
+            Button("Restart adb") {
+                // Restarting adb drops every scrcpy connection, so ask first when windows are open.
+                let open = Int(model.core.openWindows())
+                if open == 0 { restart() } else { confirmingRestart = open }
+            }
+            .disabled(restarting)
+            .help("Stop and start adb's server, e.g. if phones stopped showing up")
         }
         .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.unixExecutable, .item]) { result in
             if case .success(let url) = result { setAdb(url.path) }
         }
+        .confirmationDialog("Restart adb?", isPresented: Binding(get: { confirmingRestart > 0 }, set: { if !$0 { confirmingRestart = 0 } })) {
+            Button("Restart", role: .destructive) { restart() }
+        } message: {
+            Text("This closes \(confirmingRestart == 1 ? "1 open window" : "\(confirmingRestart) open windows") (mirrors and apps).")
+        }
+        .task(id: current) { await checkStatus() }
+    }
+
+    private func checkStatus() async {
+        status = "Checking…"
+        let core = model.core
+        guard let result = try? await offMain({ core.adbStatus() }) else { return }
+        status = Self.describe(result)
+    }
+
+    private func restart() {
+        restarting = true
+        let core = model.core
+        Task {
+            do {
+                try await offMain { try core.restartAdb() }
+                await model.refreshDevices()
+            } catch {
+                model.alert = error.localizedDescription
+            }
+            restarting = false
+            await checkStatus()
+        }
+    }
+
+    private static func describe(_ status: AdbStatus) -> String {
+        if let error = status.error { return error }
+        let devices = "\(status.devices) device\(status.devices == 1 ? "" : "s")"
+        return ["Running", devices, status.version].compactMap { $0 }.joined(separator: " · ")
     }
 
     private func choice(title: String, path: String?) -> some View {

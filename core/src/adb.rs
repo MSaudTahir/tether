@@ -41,6 +41,33 @@ impl Adb {
         Ok(parse_devices(&self.text(None, &["devices", "-l"])?))
     }
 
+    /// The adb version, e.g. "Android Debug Bridge version 1.0.41".
+    pub fn version(&self) -> Result<String> {
+        let out = self.text(None, &["version"])?;
+        Ok(out.lines().next().unwrap_or_default().trim().to_string())
+    }
+
+    /// Stops and starts the adb server, e.g. when it's stuck or using an old socket.
+    pub fn restart_server(&self) -> Result<()> {
+        // kill-server fails harmlessly when the server isn't running.
+        let _ = self.run(None, &["kill-server"], TIMEOUT);
+        self.run(None, &["start-server"], Duration::from_secs(30))?;
+        Ok(())
+    }
+
+    /// The phone's hardware serial, which is the same over USB and Wi-Fi. Used to show one entry
+    /// when both transports are connected at once (e.g. right after Go Wireless).
+    pub fn physical_serial(&self, serial: &str) -> Option<String> {
+        for prop in ["ro.serialno", "ro.boot.serialno"] {
+            let Ok(value) = self.text(Some(serial), &["shell", "getprop", prop]) else { continue };
+            let value = value.trim();
+            if !value.is_empty() && value != "unknown" {
+                return Some(value.to_string());
+            }
+        }
+        None
+    }
+
     pub fn info(&self, serial: &str) -> Result<DeviceInfo> {
         Ok(parse_info(&self.text(Some(serial), &["shell", INFO_SCRIPT])?))
     }
@@ -131,6 +158,29 @@ impl Adb {
     pub fn mouse_follows_virtual_displays(&self, serial: &str) -> Result<()> {
         self.shell(serial, "settings put global force_desktop_mode_on_external_displays 1")
     }
+}
+
+/// Shows a physical phone once when it's connected over both USB and Wi-Fi. `identity` returns the
+/// hardware serial for a transport (its serial for USB, the phone's serial for Wi-Fi). A Wi-Fi entry
+/// wins when both are present, since the user asked to go wireless.
+pub(crate) fn collapse_duplicates(devices: Vec<Device>, identity: impl Fn(&Device) -> Option<String>) -> Vec<Device> {
+    let mut shown: Vec<Device> = Vec::new();
+    let mut ids: Vec<Option<String>> = Vec::new();
+    for device in devices {
+        let id = identity(&device);
+        if let Some(id) = &id {
+            if let Some(index) = ids.iter().position(|other| other.as_deref() == Some(id.as_str())) {
+                if !shown[index].wireless && device.wireless {
+                    shown[index] = device;
+                    ids[index] = Some(id.clone());
+                }
+                continue;
+            }
+        }
+        shown.push(device);
+        ids.push(id);
+    }
+    shown
 }
 
 pub fn parse_devices(out: &str) -> Vec<Device> {
@@ -288,6 +338,21 @@ mod tests {
         assert_eq!((devices[1].state.as_str(), devices[1].wireless), ("unauthorized", true));
         let tls = parse_devices("adb-0a1b2c3d-AbCdEf._adb-tls-connect._tcp device model:M2007J3SY\n");
         assert_eq!((tls[0].short_serial.as_str(), tls[0].wireless), ("0a1b2c3d", true));
+    }
+
+    #[test]
+    fn duplicate_transports() {
+        let devices = parse_devices("0a1b2c3d device model:M2007J3SY\n192.168.1.5:5555 device model:M2007J3SY\n");
+        let show_wifi = |d: &Device| if d.wireless { Some("0a1b2c3d".into()) } else { Some(d.serial.clone()) };
+        let shown = collapse_duplicates(devices, show_wifi);
+        assert_eq!(shown.len(), 1);
+        assert_eq!((shown[0].serial.as_str(), shown[0].wireless), ("192.168.1.5:5555", true));
+
+        // Wi-Fi first is kept too, and different phones stay separate.
+        let devices = parse_devices("192.168.1.5:5555 device model:A\n0a1b2c3d device model:A\nother device model:B\n");
+        let show_wifi = |d: &Device| if d.wireless { Some("0a1b2c3d".into()) } else { Some(d.serial.clone()) };
+        let shown = collapse_duplicates(devices, show_wifi);
+        assert_eq!(shown.iter().map(|d| d.serial.as_str()).collect::<Vec<_>>(), ["192.168.1.5:5555", "other"]);
     }
 
     #[test]

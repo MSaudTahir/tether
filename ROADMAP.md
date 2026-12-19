@@ -16,6 +16,13 @@ Where Tether is and where it's going. Update this file when something lands or p
 - Releases built by GitHub Actions: `.dmg`, Windows installer and zip (x64, ARM64), Linux `.deb`,
   `.rpm` and `.tar.gz` (x86_64, ARM64).
 
+## Unreleased
+
+- A phone connected over both USB and Wi-Fi shows once (as Wi-Fi).
+- Settings → adb shows adb's status and can restart its server (asking first when windows are
+  open). macOS is built and run; Linux and Windows aren't built yet.
+- Linux: a narrow window splits into sidebar and phone pages, and the Overview's buttons wrap.
+
 ## Known limitations
 
 - Builds aren't signed: macOS needs right-click → Open the first time; Windows SmartScreen warns.

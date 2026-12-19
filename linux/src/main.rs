@@ -60,6 +60,7 @@ fn build(app: &adw::Application) {
 
     let sections = gtk::ListBox::new();
     sections.add_css_class("navigation-sidebar");
+    sections.set_activate_on_single_click(true);
     let notification_count = gtk::Label::builder().css_classes(["dim-label", "caption"]).build();
     for (name, title, icon) in [
         ("overview", "Overview", "phone-symbolic"),
@@ -89,6 +90,8 @@ fn build(app: &adw::Application) {
 
     // Content: the selected device.
     let header = adw::HeaderBar::new();
+    let back = gtk::Button::builder().icon_name("go-previous-symbolic").tooltip_text("Back to the phones and sections").visible(false).build();
+    header.pack_start(&back);
     let update = gtk::Button::builder().css_classes(["suggested-action"]).visible(false).build();
     let refresh = gtk::Button::builder().icon_name("view-refresh-symbolic").tooltip_text("Reload device info and the app list (Ctrl+R)").build();
     let pair = gtk::Button::builder().icon_name("network-wireless-symbolic").tooltip_text("Pair over Wi-Fi").build();
@@ -115,6 +118,21 @@ fn build(app: &adw::Application) {
     let split = adw::NavigationSplitView::new();
     split.set_sidebar(Some(&adw::NavigationPage::new(&sidebar, "Tether")));
     split.set_content(Some(&adw::NavigationPage::new(&content, "Device")));
+    // Below the breakpoint the sidebar and the device are separate pages: the header's back button
+    // returns to the sidebar.
+    {
+        let (split, back) = (split.clone(), back.clone());
+        back.connect_clicked(move |_| split.set_show_content(false));
+    }
+    {
+        let sync_back = {
+            let back = back.clone();
+            move |split: &adw::NavigationSplitView| back.set_visible(split.is_collapsed() && split.shows_content())
+        };
+        split.connect_collapsed_notify(sync_back.clone());
+        split.connect_show_content_notify(sync_back.clone());
+        sync_back(&split);
+    }
 
     let setup = setup::SetupView::new(model.clone());
     let stack = gtk::Stack::new();
@@ -182,10 +200,13 @@ fn build(app: &adw::Application) {
         update.connect_clicked(move |_| model.install_update());
     }
     {
-        let (model, popover) = (model.clone(), picker_popover.clone());
+        let (model, popover, split) = (model.clone(), picker_popover.clone(), split.clone());
         devices.connect_row_activated(move |_, row| {
             popover.popdown();
             model.select(Some(row.widget_name().to_string()));
+            if split.is_collapsed() {
+                split.set_show_content(true);
+            }
         });
     }
     {
@@ -196,10 +217,18 @@ fn build(app: &adw::Application) {
         });
     }
     {
+        // Selecting shows the section (also from the keyboard or code); activating, which a tap does
+        // even on the selected row, also opens the device page when the sidebar is its own page.
         let page = page.clone();
         sections.connect_row_selected(move |_, row| {
             if let Some(row) = row {
                 page.show_section(&row.widget_name());
+            }
+        });
+        let split = split.clone();
+        sections.connect_row_activated(move |_, _| {
+            if split.is_collapsed() {
+                split.set_show_content(true);
             }
         });
     }

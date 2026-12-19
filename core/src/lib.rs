@@ -13,11 +13,12 @@ mod toolchain;
 mod util;
 mod window;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use adb::Adb;
+use adb::{collapse_duplicates, Adb};
 use serde::{Deserialize, Serialize};
 pub use session::Session;
 use toolchain::Toolchain;
@@ -209,6 +210,18 @@ pub struct AdbCandidate {
     pub path: String,
 }
 
+/// What adb is doing: which binary Tether resolved, whether its server answers, and any error.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AdbStatus {
+    pub path: Option<String>,
+    pub version: Option<String>,
+    /// Whether the adb server answered (`adb devices` succeeded).
+    pub server: bool,
+    /// How many devices the server sees, before duplicate transports are merged.
+    pub devices: u32,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
 #[serde(default)]
 pub struct Config {
@@ -261,6 +274,9 @@ pub struct Core {
     sessions: Mutex<Vec<Arc<Session>>>,
     /// The open mirror window per phone (serial).
     mirrors: Mutex<Vec<(String, Arc<Session>)>>,
+    /// Wi-Fi serial -> the phone's hardware serial, to show one entry per phone. None when the phone
+    /// didn't say, so it isn't asked again on every refresh (cleared on connect and adb restart).
+    identities: Mutex<HashMap<String, Option<String>>>,
 }
 
 #[uniffi::export]
@@ -281,6 +297,7 @@ impl Core {
             config: Mutex::new(config),
             sessions: Mutex::new(Vec::new()),
             mirrors: Mutex::new(Vec::new()),
+            identities: Mutex::new(HashMap::new()),
         })
     }
 
@@ -344,7 +361,57 @@ impl Core {
     // --- devices ----------------------------------------------------------
 
     pub fn devices(&self) -> Result<Vec<Device>> {
-        self.adb()?.devices()
+        let adb = self.adb()?;
+        let devices = adb.devices()?;
+        // Resolve each Wi-Fi serial to the phone's hardware serial once; that's how a phone stays a
+        // single entry when both its USB and Wi-Fi transports are connected.
+        let unresolved: Vec<String> = devices
+            .iter()
+            .filter(|d| d.wireless && d.state == "device")
+            .map(|d| d.serial.clone())
+            .filter(|serial| !self.identities.lock().unwrap().contains_key(serial))
+            .collect();
+        for serial in unresolved {
+            let identity = adb.physical_serial(&serial);
+            self.identities.lock().unwrap().insert(serial, identity);
+        }
+        let identities = self.identities.lock().unwrap();
+        Ok(collapse_duplicates(devices, |device| {
+            if device.wireless {
+                identities.get(&device.serial).cloned().flatten()
+            } else {
+                Some(device.serial.clone())
+            }
+        }))
+    }
+
+    /// adb's binary, version and server status, for Settings.
+    pub fn adb_status(&self) -> AdbStatus {
+        let Some(path) = self.adb_path() else {
+            return AdbStatus {
+                path: None,
+                version: None,
+                server: false,
+                devices: 0,
+                error: Some(no_adb().to_string()),
+            };
+        };
+        let adb = Adb { path: path.clone() };
+        let version = adb.version().ok();
+        match adb.devices() {
+            Ok(devices) => AdbStatus { path: Some(path), version, server: true, devices: devices.len() as u32, error: None },
+            Err(e) => AdbStatus { path: Some(path), version, server: false, devices: 0, error: Some(e.to_string()) },
+        }
+    }
+
+    /// Stops and starts adb's server, e.g. if it stopped seeing phones or is wedged. Open scrcpy
+    /// windows can't survive that, so they're closed first (see `open_windows`).
+    pub fn restart_adb(&self) -> Result<()> {
+        let adb = self.adb()?;
+        self.stop_sessions();
+        adb.restart_server()?;
+        self.identities.lock().unwrap().clear();
+        Ok(())
     }
 
     pub fn device_info(&self, serial: String) -> Result<DeviceInfo> {
@@ -465,6 +532,7 @@ impl Core {
 
     pub fn connect(&self, address: String) -> Result<()> {
         self.adb()?.connect(&address)?;
+        self.identities.lock().unwrap().remove(&address);
         self.remember_address(&address);
         Ok(())
     }
@@ -472,6 +540,7 @@ impl Core {
     /// Switches a USB device to Wi-Fi. Returns the new address, which is remembered for reconnecting.
     pub fn go_wireless(&self, serial: String) -> Result<String> {
         let address = self.adb()?.go_wireless(&serial)?;
+        self.identities.lock().unwrap().remove(&address);
         self.remember_address(&address);
         Ok(address)
     }
@@ -603,6 +672,11 @@ impl Core {
             args.extend(["--video-codec=h265".into(), "--video-bit-rate=20M".into()]);
         }
         self.start_scrcpy(args)
+    }
+
+    /// How many scrcpy windows (mirrors and apps) are open, e.g. to warn before restarting adb.
+    pub fn open_windows(&self) -> u32 {
+        self.sessions.lock().unwrap().iter().filter(|s| !s.finished()).count() as u32
     }
 
     /// Closes all scrcpy windows (call this when the app quits).
