@@ -48,11 +48,35 @@ Roughly in order:
 2. **Universal macOS build** (Intel and Apple Silicon).
 3. **Tether's own mirror view**: implement scrcpy's client side (video decoding, input) in the core
    so the phone can show in native windows (rounded corners, glass/Mica) or inside the main window.
-   A GPUI prototype is in [`gpui/`](gpui/): the core's scrcpy client decodes the video (OpenH264)
-   and sends input; on macOS it runs at 60 fps at 720×1600 with about a quarter of a CPU core.
-4. **A full desktop experience**: Tether's GPUI client and scrcpy running the phone as a desktop,
-   with apps on a large virtual display (Android's desktop mode) shown in one Tether window,
-   along with Tether's own taskbar, app launcher and notifications. Builds on item 3.
+   A GPUI prototype is in [`gpui/`](gpui/): the core's scrcpy client decodes the video and sends
+   input. On macOS it decodes with VideoToolbox and GPUI draws the decoder's GPU frames: the full
+   1080×2400 at 54 fps for about 4% of a CPU core, against about 40% in software (OpenH264, still
+   the fallback and the only decoder elsewhere). Hardware decoding on Windows (Media Foundation)
+   and Linux (VA-API) is still to do.
+4. **A full desktop experience**: Tether's GPUI client and scrcpy running the phone as a desktop.
+   It is the Desktop mode of the GPUI Tether in [`gpui/`](gpui/). It is laid out like Android's desktop
+   mode: desktop icons and a full-width taskbar with the launcher, apps, what's playing,
+   notifications, the phone's status and the clock, which open a quick settings panel (media
+   controls, toggles, brightness and volume) and a notification panel. Each app runs in a window
+   of its own on its own virtual display, sized to the window, and any phone window can pop out
+   into its own window on the computer and back without the app restarting. Windows remember
+   where they were, snap to half the screen, and Alt-Tab switches them; mouse hover reaches the
+   phone; APKs dropped on the desktop are installed; Preview shows images, PDFs and text; the
+   phone's sound can play on the computer; panels and windows animate in.
+   Notifications open in their app's window; with Tether
+   Buddy they open the exact chat there and get their buttons, replies and clearing. It also has
+   file explorers for the phone and the computer (drag files between them to copy) and a Settings
+   app for the phone's network, display and sound settings. Built and run on macOS only; not yet
+   built for Linux or Windows. Buddy 3's notification buttons, replies, clearing, album art and
+   seeking are built but not yet tried on a phone. Next: multi-touch, reopening last session's
+   windows, and folding it into the Tether apps.
+5. **One Tether in GPUI**: replace the native apps (SwiftUI, WinUI, GTK) with the GPUI app in
+   [`gpui/`](gpui/), so all three computers share one UI. On macOS it already does what the
+   native app does (phones, pairing, setup, details, clipboard, notifications, apps, photos, files,
+   settings), with the Desktop mode inside it, and replaces it locally. Still to do: build and run
+   it on Linux and Windows, a first-run walkthrough like the native apps', installing Tether
+   updates in the app (it links to them), then switching the releases and CI over and retiring
+   the native apps.
 
 ## Ideas
 

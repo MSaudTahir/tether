@@ -49,6 +49,7 @@ fn parse_record(record: &[&str]) -> Option<PhoneNotification> {
         title: title.unwrap_or_default(),
         text: text.unwrap_or_default(),
         time: field("when=").and_then(|w| w.parse().ok()).unwrap_or(0),
+        actions: Vec::new(),
     })
 }
 

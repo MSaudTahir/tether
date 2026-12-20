@@ -62,7 +62,12 @@ public final class Helper {
             return;
         }
         if (args.length > 1 && args[0].equals("notification")) {
-            openNotification(args[1]);
+            openNotification(args[1], args.length > 2 ? Integer.parseInt(args[2]) : -1);
+            return;
+        }
+        if (args.length > 1 && args[0].equals("buddy")) {
+            String arg = args.length > 2 ? new String(Base64.decode(args[2], Base64.DEFAULT), "UTF-8") : null;
+            printBundle(callBuddy(args[1], arg));
             return;
         }
         if (args.length > 0 && args[0].equals("clipboard")) {
@@ -213,7 +218,7 @@ public final class Helper {
      * Gets the notification's PendingIntent from Tether Buddy and sends it from here, as the shell,
      * which may start activities from the background (Buddy, running in the background, may not).
      */
-    private static void openNotification(String key) throws Exception {
+    private static void openNotification(String key, int display) throws Exception {
         Context shell = systemContext();
         Bundle result = callBuddy("intent", key);
         if (result == null || !result.getBoolean("listening")) {
@@ -231,8 +236,51 @@ public final class Helper {
             ActivityOptions.class.getMethod("setPendingIntentBackgroundActivityStartMode", int.class).invoke(options, 1);
         } catch (NoSuchMethodException ignored) {
         }
+        if (display >= 0 && Build.VERSION.SDK_INT >= 26) {
+            // Open it in the app's own window (its virtual display) rather than on the phone's screen.
+            options.setLaunchDisplayId(display);
+        }
         intent.send(shell, 0, null, null, null, null, options.toBundle());
         System.out.println("ok");
+    }
+
+    /**
+     * Prints a Buddy reply one value a line: "key \t type \t value". Types: s (base64 UTF-8 text),
+     * n (number or true/false), b (base64 bytes), a (text list: base64 items joined by commas),
+     * z (true/false list joined by commas).
+     */
+    private static void printBundle(Bundle bundle) throws Exception {
+        PrintStream out = new PrintStream(System.out, false, "UTF-8");
+        if (bundle == null) {
+            out.println("installed\tn\tfalse");
+            out.flush();
+            return;
+        }
+        for (String key : bundle.keySet()) {
+            Object value = bundle.get(key);
+            if (value instanceof String) {
+                out.println(key + "\ts\t" + Base64.encodeToString(((String) value).getBytes("UTF-8"), Base64.NO_WRAP));
+            } else if (value instanceof Number || value instanceof Boolean) {
+                out.println(key + "\tn\t" + value);
+            } else if (value instanceof byte[]) {
+                out.println(key + "\tb\t" + Base64.encodeToString((byte[]) value, Base64.NO_WRAP));
+            } else if (value instanceof String[]) {
+                StringBuilder items = new StringBuilder();
+                for (String item : (String[]) value) {
+                    if (items.length() > 0) items.append(',');
+                    items.append(Base64.encodeToString((item == null ? "" : item).getBytes("UTF-8"), Base64.NO_WRAP));
+                }
+                out.println(key + "\ta\t" + items);
+            } else if (value instanceof boolean[]) {
+                StringBuilder items = new StringBuilder();
+                for (boolean item : (boolean[]) value) {
+                    if (items.length() > 0) items.append(',');
+                    items.append(item);
+                }
+                out.println(key + "\tz\t" + items);
+            }
+        }
+        out.flush();
     }
 
     /**

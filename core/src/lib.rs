@@ -7,9 +7,13 @@ mod apps;
 mod buddy;
 #[cfg(feature = "client")]
 pub mod client;
+#[cfg(all(feature = "client", target_os = "macos"))]
+pub mod videotoolbox;
 mod files;
+mod media;
 mod notifications;
 mod photos;
+mod quick;
 mod session;
 mod toolchain;
 mod util;
@@ -135,6 +139,91 @@ pub struct PhoneNotification {
     pub text: String,
     /// Milliseconds since 1970, or 0 if the notification doesn't say.
     pub time: u64,
+    /// Its buttons (Reply, Mark as read, ...): only with Tether Buddy.
+    pub actions: Vec<NotificationAction>,
+}
+
+/// A notification's button.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct NotificationAction {
+    pub title: String,
+    /// Takes typed text (a reply).
+    pub reply: bool,
+}
+
+/// What's playing on the phone (or was, if paused).
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct NowPlaying {
+    pub package: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub playing: bool,
+    pub position_ms: Option<u64>,
+    /// Album art, duration and seeking need Tether Buddy.
+    pub duration_ms: Option<u64>,
+    pub art_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MediaAction {
+    PlayPause,
+    Next,
+    Previous,
+}
+
+/// The phone's quick settings, read in one go.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct QuickSettings {
+    pub wifi: bool,
+    pub bluetooth: bool,
+    pub mobile_data: bool,
+    pub airplane: bool,
+    pub location: bool,
+    pub auto_rotate: bool,
+    pub battery_saver: bool,
+    pub dark_mode: bool,
+    pub do_not_disturb: bool,
+    pub stay_awake: bool,
+    pub show_touches: bool,
+    /// 0 to 1.
+    pub brightness: f32,
+    pub auto_brightness: bool,
+    pub screen_timeout_seconds: u32,
+    pub font_scale: f32,
+    pub animation_scale: f32,
+    pub volumes: Vec<Volume>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum QuickToggle {
+    Wifi,
+    Bluetooth,
+    MobileData,
+    Airplane,
+    Location,
+    AutoRotate,
+    BatterySaver,
+    DarkMode,
+    DoNotDisturb,
+    StayAwake,
+    ShowTouches,
+    AutoBrightness,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum VolumeStream {
+    Media,
+    Ring,
+    Notification,
+    Alarm,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Volume {
+    pub stream: VolumeStream,
+    pub level: u32,
+    pub max: u32,
 }
 
 /// A file or folder on the phone.
@@ -437,13 +526,100 @@ impl Core {
         if !others.is_empty() {
             apps.extend(apps::other_packages(&adb, &self.data_dir, &serial, &others));
         }
+        // Buttons come from Tether Buddy, when it's there (one more adb round trip).
+        let mut actions = if buddy::state(&adb, &serial).ok() == Some(BuddyState::Ready) {
+            buddy::actions(&adb, &self.data_dir, &serial).unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
         for notification in &mut list {
             if let Some(app) = apps.iter().find(|a| a.package == notification.package) {
                 notification.app_name = app.name.clone();
                 notification.icon_path = app.icon_path.clone();
             }
+            notification.actions = actions.remove(&notification.key).unwrap_or_default();
         }
         Ok(list)
+    }
+
+    /// Runs a notification's own action (open it) on a virtual display, so it opens in that app
+    /// window rather than on the phone's screen. Needs Tether Buddy; false if it isn't ready.
+    pub fn open_notification_on(&self, serial: String, key: String, display: u32) -> Result<bool> {
+        buddy::open_notification(&self.adb()?, &self.data_dir, &serial, &key, Some(display))
+    }
+
+    /// Runs one of a notification's buttons, with `reply` as the typed text for a reply button.
+    /// Needs Tether Buddy.
+    pub fn notification_action(&self, serial: String, key: String, index: u32, reply: Option<String>) -> Result<bool> {
+        buddy::run_action(&self.adb()?, &self.data_dir, &serial, &key, index, reply.as_deref())
+    }
+
+    /// Clears a notification. Needs Tether Buddy.
+    pub fn dismiss_notification(&self, serial: String, key: String) -> Result<bool> {
+        buddy::dismiss(&self.adb()?, &self.data_dir, &serial, &key)
+    }
+
+    /// What's playing: from Tether Buddy (with art and duration) when it's ready, else from dumpsys.
+    pub fn now_playing(&self, serial: String) -> Result<Option<NowPlaying>> {
+        let adb = self.adb()?;
+        if buddy::state(&adb, &serial).ok() == Some(BuddyState::Ready) {
+            if let Ok(Some(playing)) = buddy::media(&adb, &self.data_dir, &serial) {
+                return Ok(Some(playing));
+            }
+        }
+        Ok(media::parse(&adb.text(Some(&serial), &["shell", "dumpsys media_session"])?))
+    }
+
+    /// Play/pause, next or previous, as the phone's media keys (works for whatever is playing).
+    pub fn media_action(&self, serial: String, action: MediaAction) -> Result<()> {
+        let key = match action {
+            MediaAction::PlayPause => "KEYCODE_MEDIA_PLAY_PAUSE",
+            MediaAction::Next => "KEYCODE_MEDIA_NEXT",
+            MediaAction::Previous => "KEYCODE_MEDIA_PREVIOUS",
+        };
+        self.adb()?.shell(&serial, &format!("input keyevent {key}"))
+    }
+
+    /// Seeks what's playing to `position_ms`. Needs Tether Buddy.
+    pub fn media_seek(&self, serial: String, position_ms: u64) -> Result<bool> {
+        buddy::media_control(&self.adb()?, &self.data_dir, &serial, &format!("seek:{position_ms}"))
+    }
+
+    pub fn quick_settings(&self, serial: String) -> Result<QuickSettings> {
+        Ok(quick::parse(&self.adb()?.text(Some(&serial), &["shell", quick::READ])?))
+    }
+
+    pub fn set_quick_toggle(&self, serial: String, toggle: QuickToggle, on: bool) -> Result<()> {
+        self.adb()?.shell(&serial, &quick::toggle_command(toggle, on))
+    }
+
+    /// Screen brightness, 0 to 1 (turns auto brightness off, like dragging the phone's slider).
+    pub fn set_brightness(&self, serial: String, level: f32) -> Result<()> {
+        let level = level.clamp(0.0, 1.0);
+        let command = format!(
+            "settings put system screen_brightness_mode 0; settings put system screen_brightness_float {level}; settings put system screen_brightness {}",
+            (level * 255.0).round() as u32
+        );
+        self.adb()?.shell(&serial, &command)
+    }
+
+    pub fn set_volume(&self, serial: String, stream: VolumeStream, level: u32) -> Result<()> {
+        self.adb()?.shell(&serial, &format!("cmd media_session volume --stream {} --set {level}", quick::stream_id(stream)))
+    }
+
+    pub fn set_screen_timeout(&self, serial: String, seconds: u32) -> Result<()> {
+        self.adb()?.shell(&serial, &format!("settings put system screen_off_timeout {}", seconds as u64 * 1000))
+    }
+
+    pub fn set_font_scale(&self, serial: String, scale: f32) -> Result<()> {
+        self.adb()?.shell(&serial, &format!("settings put system font_scale {}", scale.clamp(0.5, 2.0)))
+    }
+
+    /// Window, transition and animator speeds together (0 turns animations off).
+    pub fn set_animation_scale(&self, serial: String, scale: f32) -> Result<()> {
+        let scale = scale.clamp(0.0, 10.0);
+        let command = ["window_animation_scale", "transition_animation_scale", "animator_duration_scale"].map(|k| format!("settings put global {k} {scale}")).join("; ");
+        self.adb()?.shell(&serial, &command)
     }
 
     /// Opens a notification: with Tether Buddy, runs its own action on the phone (e.g. opens that
@@ -451,7 +627,7 @@ impl Core {
     /// the phone. Returns whether the action ran.
     pub fn open_notification(&self, serial: String, key: String) -> Result<bool> {
         let adb = self.adb()?;
-        if buddy::open_notification(&adb, &self.data_dir, &serial, &key).unwrap_or(false) {
+        if buddy::open_notification(&adb, &self.data_dir, &serial, &key, None).unwrap_or(false) {
             return Ok(true);
         }
         adb.shell(&serial, "cmd statusbar expand-notifications")?;
@@ -694,7 +870,19 @@ impl Core {
     /// Starts Tether's own scrcpy client for a phone (prototype): video frames go to `on_event`.
     /// Needs the scrcpy-server that comes with the scrcpy in use, and that it's the version the
     /// client speaks.
-    pub fn start_client(&self, serial: &str, max_size: u32, on_event: impl Fn(client::Event) + Send + 'static) -> Result<client::Client> {
+    pub fn start_client(&self, serial: &str, options: &client::Options, on_event: impl Fn(client::Event) + Send + 'static) -> Result<client::Client> {
+        let server = self.client_server()?;
+        client::Client::start(self.adb()?, serial, &server.to_string_lossy(), options, on_event)
+    }
+
+    /// Plays the phone's sound on the computer instead of the phone, while the returned value lives.
+    pub fn start_audio(&self, serial: &str, on_samples: impl Fn(Option<&[i16]>) + Send + 'static) -> Result<client::Audio> {
+        let server = self.client_server()?;
+        client::Audio::start(self.adb()?, serial, &server.to_string_lossy(), on_samples)
+    }
+
+    /// scrcpy's server, checked to be the version the client speaks.
+    fn client_server(&self) -> Result<PathBuf> {
         let scrcpy = PathBuf::from(self.scrcpy_path().ok_or_else(|| CoreError::Failed("scrcpy isn't installed. Open Setup.".into()))?);
         let dir = scrcpy.parent().map(PathBuf::from).unwrap_or_default();
         // Next to scrcpy (Tether's download, Windows), or in share/ (Homebrew, Linux packages).
@@ -710,7 +898,7 @@ impl Core {
                 version.unwrap_or_default()
             )));
         }
-        client::Client::start(self.adb()?, serial, &server.to_string_lossy(), max_size, on_event)
+        Ok(server)
     }
 
     fn scrcpy_version_of(&self, scrcpy: &std::path::Path) -> Option<String> {

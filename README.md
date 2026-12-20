@@ -37,6 +37,14 @@ A small desktop app for using your Android phone from your computer, built on
 | Linux (GNOME 46+, e.g. Fedora 40+, Ubuntu 24.04+) | GTK4 + libadwaita | ✅ Works (tested on Fedora 44, x86_64) |
 | Windows 10/11 (x64, ARM64) | WinUI 3 | ✅ Works (tested on Windows 11 ARM) |
 
+**Coming next: one Tether for every computer, built with [GPUI](https://gpui.rs).** It draws the
+phone itself (no scrcpy windows), with hardware video decoding on macOS. It does what the apps above
+do, and adds a **Desktop mode**: the phone runs as an Android-style desktop, with a taskbar, a
+launcher, quick settings, what's playing, notifications, file explorers for both the phone and the
+computer, Preview, and the phone's sound on the computer. Each app gets a window that snaps,
+resizes and pops out. It runs on macOS but isn't in the releases yet. Build it from
+[`gpui/`](gpui/) (see its README) and see ROADMAP.md item 5.
+
 [`python/`](python/) has the original Qt version this grew out of; it's no longer maintained.
 See [ROADMAP.md](ROADMAP.md) for known limitations and what's next.
 
@@ -110,7 +118,8 @@ Tether works with nothing installed on the phone. **Tether Buddy** is an optiona
 app (no screens, no internet access) for the few things adb can't do on its own: Android only lets an
 installed app see a notification's action. With Buddy, clicking a notification runs that action. Tether
 offers to install it in the Notifications section, and turns it on over adb; you can uninstall it like
-any other app.
+any other app. Buddy 3 also runs a notification's buttons (with replies), clears notifications, and
+reads and controls what's playing; Tether's Desktop mode uses these, and the apps offer the update.
 
 ## Building from source
 
@@ -134,6 +143,9 @@ open macos/build/Tether.app
 [UniFFI](https://mozilla.github.io/uniffi-rs/), builds the app with SwiftPM, and puts together the
 `.app` bundle (ad-hoc signed). Data (scrcpy, the app cache, settings) lives in
 `~/Library/Application Support/io.github.msaudtahir.Tether`.
+
+The GPUI Tether that will replace it builds with `gpui/bundle.sh` (→ `gpui/build/Tether.app`, the
+same bundle id and data folder); see [gpui/README.md](gpui/README.md).
 
 ### Linux
 
@@ -181,7 +193,7 @@ One shared core holds all the logic; each platform gets a thin native UI on top 
 | [`macos/`](macos/) | SwiftUI app with Liquid Glass. |
 | [`linux/`](linux/) | GTK4 + libadwaita app in Rust. |
 | [`windows/`](windows/) | WinUI 3 app in C#. |
-| [`gpui/`](gpui/) | Prototype, not released: Tether's own mirror view, drawn with GPUI from the core's scrcpy client (`core/src/client.rs`). See its README. |
+| [`gpui/`](gpui/) | Tether rebuilt with GPUI, not released yet: the main window and the Desktop mode (the phone as an Android-style desktop), drawn from the core's scrcpy client (`core/src/client.rs`; VideoToolbox decoding on macOS). Meant to replace the native apps; see its README and ROADMAP item 5. |
 | [`helper/`](helper/) | A tiny program that runs on the phone (via `app_process`, nothing installed) to list apps with their icons, use the clipboard, and run notification actions with Buddy's help. The core embeds the built `helper.dex`. |
 | [`buddy/`](buddy/) | Tether Buddy, the optional companion app (a notification listener). The core embeds the built `buddy.apk`. |
 | [`icon/`](icon/) | The app icon and the script that draws it (`swift icon/make_icon.swift icon/icon.png`). |

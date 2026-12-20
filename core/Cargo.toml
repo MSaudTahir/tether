@@ -28,8 +28,13 @@ base64 = "0.22"
 # Only for Tether's own scrcpy client (the `client` feature, used by the gpui prototype).
 openh264 = { version = "0.9", optional = true }
 
+# The client's VideoToolbox frames (CVPixelBuffer), at the exact versions GPUI draws them with.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-video = { version = "=0.3.2", optional = true }
+objc2-core-foundation = { version = "=0.3.2", optional = true }
+
 [features]
-client = ["dep:openh264"]
+client = ["dep:openh264", "dep:objc2-core-video", "dep:objc2-core-foundation"]
 
 [profile.release]
 lto = true

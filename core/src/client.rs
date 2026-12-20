@@ -1,6 +1,10 @@
 //! Tether's own scrcpy client (prototype, behind the `client` feature): starts scrcpy's server on
-//! the phone, decodes its H.264 video into RGBA frames and sends input back, so a UI can draw the
-//! phone itself instead of opening scrcpy's window.
+//! the phone, decodes its H.264 video and sends input back, so a UI can draw the phone itself
+//! instead of opening scrcpy's window. It can show the phone's screen, or run an app on its own
+//! virtual display (one per window, resizable).
+//!
+//! On macOS, video is decoded in hardware (VideoToolbox) into GPU buffers; elsewhere, or if
+//! VideoToolbox can't, in software (OpenH264) into RGBA.
 //!
 //! Matches the protocol of the scrcpy-server it's given (see scrcpy's doc/develop.md); the server
 //! must be the same version as `SERVER_VERSION`.
@@ -13,7 +17,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
 
 use crate::adb::Adb;
@@ -32,9 +35,16 @@ pub struct Frame {
     pub rgba: Vec<u8>,
 }
 
+/// A decoded picture: on the GPU (macOS, hardware decoding) or in memory.
+pub enum Picture {
+    #[cfg(target_os = "macos")]
+    Gpu(crate::videotoolbox::PixelBuffer),
+    Rgba(Frame),
+}
+
 /// What the video thread reports.
 pub enum Event {
-    Frame(Frame),
+    Frame(Picture),
     /// The stream ended, with the reason if it failed.
     Closed(Option<String>),
 }
@@ -69,6 +79,22 @@ pub enum Touch {
     Down,
     Up,
     Move,
+    /// The pointer moved with no button down (hover: tooltips and hover states on the phone).
+    Hover,
+}
+
+/// What a client shows.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// Caps the longer side of the video (0 = full size). Ignored for virtual displays.
+    pub max_size: u32,
+    /// A new virtual display of this size and density instead of the phone's screen, e.g. for an
+    /// app window. `None` mirrors the phone.
+    pub display: Option<(u32, u32, u32)>,
+    /// The app to start on the virtual display.
+    pub app: Option<String>,
+    /// Decode in software even where hardware decoding is available.
+    pub software: bool,
 }
 
 /// A running connection to a phone: video comes in through `on_event`, input goes out through the
@@ -80,13 +106,15 @@ pub struct Client {
     /// The size of the video, which positions in input events are relative to.
     size: Arc<Mutex<(u32, u32)>>,
     stopped: Arc<AtomicBool>,
+    /// The virtual display's id on the phone, once the server has said it (app windows only).
+    display_id: Arc<Mutex<Option<u32>>>,
 }
 
 impl Client {
     /// Pushes `server_path` (scrcpy-server) to the phone, starts it and connects. `max_size` caps
     /// the longer side of the video (0 = the phone's own size). Frames and the end of the stream are
     /// passed to `on_event` on a background thread.
-    pub(crate) fn start(adb: Adb, serial: &str, server_path: &str, max_size: u32, on_event: impl Fn(Event) + Send + 'static) -> Result<Client> {
+    pub(crate) fn start(adb: Adb, serial: &str, server_path: &str, options: &Options, on_event: impl Fn(Event) + Send + 'static) -> Result<Client> {
         adb.run(Some(serial), &["push", server_path, DEVICE_SERVER_PATH], Duration::from_secs(30))?;
 
         // A forward tunnel: the server listens on the phone and we connect through adb.
@@ -95,7 +123,7 @@ impl Client {
         let port = free_port()?;
         adb.run(Some(serial), &["forward", &format!("tcp:{port}"), &socket], Duration::from_secs(10))?;
 
-        let args = [
+        let mut args = vec![
             "-s".to_string(),
             serial.to_string(),
             "shell".into(),
@@ -109,11 +137,32 @@ impl Client {
             "tunnel_forward=true".into(),
             "audio=false".into(),
             "video_codec=h264".into(),
-            format!("max_size={max_size}"),
             "stay_awake=true".into(),
             "cleanup=true".into(),
         ];
-        let mut server = command(&adb.path).args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        match options.display {
+            // A flex display follows the window's size (see `resize`); closing it closes its apps.
+            Some((width, height, dpi)) => args.extend([
+                format!("new_display={width}x{height}/{dpi}"),
+                "flex_display=true".into(),
+                "vd_destroy_content=true".into(),
+            ]),
+            None => args.push(format!("max_size={}", options.max_size)),
+        }
+        let mut server = command(&adb.path).args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        // The server logs the virtual display it made ("New display: WxH/DPI (id=N)").
+        let display_id = Arc::new(Mutex::new(None));
+        if let Some(out) = server.stdout.take() {
+            let display_id = display_id.clone();
+            thread::spawn(move || {
+                use std::io::BufRead;
+                for line in std::io::BufReader::new(out).lines().map_while(std::result::Result::ok) {
+                    if let Some(id) = parse_display_id(&line) {
+                        *display_id.lock().unwrap() = Some(id);
+                    }
+                }
+            });
+        }
 
         // The server takes a moment to start listening; until then adb accepts and closes.
         let connected = connect(port, Duration::from_secs(10));
@@ -139,20 +188,40 @@ impl Client {
         let size = Arc::new(Mutex::new((0, 0)));
         let stopped = Arc::new(AtomicBool::new(false));
         {
-            let (mut video, size, stopped) = (video.try_clone()?, size.clone(), stopped.clone());
+            let (mut video, size, stopped, software) = (video.try_clone()?, size.clone(), stopped.clone(), options.software);
             thread::spawn(move || {
-                let result = read_video(&mut video, &size, &on_event);
+                let result = read_video(&mut video, &size, software, &on_event);
                 let error = if stopped.load(Ordering::Relaxed) { None } else { result.err().map(|e| e.to_string()) };
                 on_event(Event::Closed(error));
             });
         }
-        Ok(Client {
-            server: Mutex::new(server),
-            control: Mutex::new(control),
-            video,
-            size,
-            stopped,
-        })
+        let client = Client { server: Mutex::new(server), control: Mutex::new(control), video, size, stopped, display_id };
+        if let Some(app) = &options.app {
+            client.start_app(app);
+        }
+        Ok(client)
+    }
+
+    /// The id of this client's virtual display on the phone, once known (app windows only).
+    pub fn display_id(&self) -> Option<u32> {
+        *self.display_id.lock().unwrap()
+    }
+
+    /// Starts an app (by package) on this client's virtual display.
+    pub fn start_app(&self, package: &str) {
+        let name = &package.as_bytes()[..package.len().min(255)];
+        let mut msg = vec![16u8, name.len() as u8];
+        msg.extend_from_slice(name);
+        self.send(&msg);
+    }
+
+    /// Resizes this client's virtual display (in pixels), e.g. when its window is resized; the app
+    /// relays out and the video changes size with it.
+    pub fn resize(&self, width: u32, height: u32) {
+        let mut msg = vec![21u8];
+        msg.extend_from_slice(&(width.min(u16::MAX as u32) as u16).to_be_bytes());
+        msg.extend_from_slice(&(height.min(u16::MAX as u32) as u16).to_be_bytes());
+        self.send(&msg);
     }
 
     /// A touch (one finger, as scrcpy's mouse) at `(x, y)` in video pixels.
@@ -162,8 +231,10 @@ impl Client {
             Touch::Down => (0u8, 0xffffu16, 1i32),
             Touch::Up => (1, 0, 1),
             Touch::Move => (2, 0xffff, 0),
+            // MotionEvent.ACTION_HOVER_MOVE: scrcpy sends it as a mouse, not a finger.
+            Touch::Hover => (7, 0, 0),
         };
-        let buttons: i32 = if action == 1 { 0 } else { 1 };
+        let buttons: i32 = if action == 1 || action == 7 { 0 } else { 1 };
         let mut msg = vec![2u8, action];
         msg.extend_from_slice(&u64::MAX.to_be_bytes()); // the mouse pointer
         msg.extend_from_slice(&position);
@@ -232,6 +303,12 @@ impl Client {
     }
 }
 
+/// The display id in the server's "New display: 1080x1920/320 (id=12)" line.
+fn parse_display_id(line: &str) -> Option<u32> {
+    let rest = line.split_once("New display:")?.1;
+    rest.split_once("(id=")?.1.split(')').next()?.trim().parse().ok()
+}
+
 impl Drop for Client {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Relaxed);
@@ -243,15 +320,14 @@ impl Drop for Client {
 
 /// Splits the video socket into packets and decodes them. Config packets (SPS/PPS) are kept and
 /// sent to the decoder with the next frame, like scrcpy does.
-fn read_video(video: &mut TcpStream, size: &Mutex<(u32, u32)>, on_event: &impl Fn(Event)) -> Result<()> {
-    let mut decoder = Decoder::new().map_err(|e| CoreError::Failed(format!("H.264 decoder: {e}")))?;
+fn read_video(video: &mut TcpStream, size: &Mutex<(u32, u32)>, software: bool, on_event: &impl Fn(Event)) -> Result<()> {
+    let mut decoder = VideoDecoder::new(software)?;
     let mut config: Vec<u8> = Vec::new();
-    let mut rgba = Vec::new();
     loop {
         let mut header = [0u8; 12];
         video.read_exact(&mut header)?;
         if header[0] & 0x80 != 0 {
-            // A session packet: a new capture (e.g. the phone rotated) with its size.
+            // A session packet: a new capture (the phone rotated, or the display was resized).
             let width = u32::from_be_bytes(header[4..8].try_into().unwrap());
             let height = u32::from_be_bytes(header[8..12].try_into().unwrap());
             *size.lock().unwrap() = (width, height);
@@ -270,19 +346,61 @@ fn read_video(video: &mut TcpStream, size: &Mutex<(u32, u32)>, on_event: &impl F
             merged.extend_from_slice(&packet);
             packet = merged;
         }
-        let decoded = match decoder.decode(&packet) {
-            Ok(Some(yuv)) => yuv,
-            Ok(None) => continue,
-            Err(e) => {
-                // A broken packet shouldn't end the stream; the next key frame recovers.
-                eprintln!("decode: {e}");
-                continue;
+        if let Some(picture) = decoder.decode(&packet)? {
+            on_event(Event::Frame(picture));
+        }
+    }
+}
+
+/// VideoToolbox where possible, OpenH264 otherwise (and if VideoToolbox gives up on the stream).
+enum VideoDecoder {
+    #[cfg(target_os = "macos")]
+    Hardware(crate::videotoolbox::Decoder),
+    Software(openh264::decoder::Decoder, Vec<u8>),
+}
+
+impl VideoDecoder {
+    fn new(software: bool) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        if !software {
+            return Ok(VideoDecoder::Hardware(crate::videotoolbox::Decoder::new()));
+        }
+        let _ = software;
+        Self::software()
+    }
+
+    fn software() -> Result<Self> {
+        let decoder = openh264::decoder::Decoder::new().map_err(|e| CoreError::Failed(format!("H.264 decoder: {e}")))?;
+        Ok(VideoDecoder::Software(decoder, Vec::new()))
+    }
+
+    fn decode(&mut self, packet: &[u8]) -> Result<Option<Picture>> {
+        match self {
+            #[cfg(target_os = "macos")]
+            VideoDecoder::Hardware(decoder) => match decoder.decode(packet) {
+                Ok(picture) => Ok(picture.map(Picture::Gpu)),
+                Err(e) => {
+                    eprintln!("VideoToolbox can't decode this stream ({e}); decoding in software");
+                    *self = Self::software()?;
+                    self.decode(packet)
+                }
+            },
+            VideoDecoder::Software(decoder, rgba) => {
+                let decoded = match decoder.decode(packet) {
+                    Ok(Some(yuv)) => yuv,
+                    Ok(None) => return Ok(None),
+                    Err(e) => {
+                        // A broken packet shouldn't end the stream; the next key frame recovers.
+                        eprintln!("decode: {e}");
+                        return Ok(None);
+                    }
+                };
+                let (width, height) = decoded.dimensions();
+                rgba.resize(width * height * 4, 0);
+                decoded.write_rgba8(rgba);
+                Ok(Some(Picture::Rgba(Frame { width: width as u32, height: height as u32, rgba: rgba.clone() })))
             }
-        };
-        let (width, height) = decoded.dimensions();
-        rgba.resize(width * height * 4, 0);
-        decoded.write_rgba8(&mut rgba);
-        on_event(Event::Frame(Frame { width: width as u32, height: height as u32, rgba: rgba.clone() }));
+        }
     }
 }
 
@@ -324,12 +442,122 @@ fn random_scid() -> u32 {
     (nanos ^ std::process::id().rotate_left(16)) & 0x7fff_ffff
 }
 
+/// The phone's sound, played on the computer: an audio-only scrcpy connection (Android 11+).
+/// While it runs the phone doesn't play the sound itself. Samples are 48 kHz stereo, 16-bit,
+/// interleaved, passed to `on_samples` on a background thread; `None` when the stream ends.
+pub struct Audio {
+    server: Mutex<Child>,
+    socket: TcpStream,
+    stopped: Arc<AtomicBool>,
+}
+
+const CODEC_RAW: u32 = 0x0072_6177;
+pub const AUDIO_RATE: u32 = 48_000;
+
+impl Audio {
+    pub(crate) fn start(adb: Adb, serial: &str, server_path: &str, on_samples: impl Fn(Option<&[i16]>) + Send + 'static) -> Result<Audio> {
+        adb.run(Some(serial), &["push", server_path, DEVICE_SERVER_PATH], Duration::from_secs(30))?;
+        let scid = random_scid();
+        let socket = format!("localabstract:scrcpy_{scid:08x}");
+        let port = free_port()?;
+        adb.run(Some(serial), &["forward", &format!("tcp:{port}"), &socket], Duration::from_secs(10))?;
+        let args = [
+            "-s".to_string(),
+            serial.to_string(),
+            "shell".into(),
+            format!("CLASSPATH={DEVICE_SERVER_PATH}"),
+            "app_process".into(),
+            "/".into(),
+            "com.genymobile.scrcpy.Server".into(),
+            SERVER_VERSION.into(),
+            format!("scid={scid:08x}"),
+            "log_level=info".into(),
+            "tunnel_forward=true".into(),
+            "video=false".into(),
+            "control=false".into(),
+            "audio=true".into(),
+            // Raw PCM: nothing to decode, and plenty of room for it over USB or Wi-Fi.
+            "audio_codec=raw".into(),
+            "send_device_meta=false".into(),
+            "cleanup=true".into(),
+        ];
+        let mut server = command(&adb.path).args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        // The only socket: the server sends a byte on it once listening.
+        let start = Instant::now();
+        let mut audio = loop {
+            if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+                let mut dummy = [0u8; 1];
+                if stream.read_exact(&mut dummy).is_ok() {
+                    break stream;
+                }
+            }
+            if start.elapsed() > Duration::from_secs(10) {
+                let _ = server.kill();
+                let _ = adb.run(Some(serial), &["forward", "--remove", &format!("tcp:{port}")], Duration::from_secs(5));
+                return Err(CoreError::Failed("The phone's sound didn't start".into()));
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        let _ = adb.run(Some(serial), &["forward", "--remove", &format!("tcp:{port}")], Duration::from_secs(5));
+        match read_u32(&mut audio)? {
+            CODEC_RAW => {}
+            0 => {
+                let _ = server.kill();
+                return Err(CoreError::Failed("This phone can't share its sound (it needs Android 11 or later)".into()));
+            }
+            other => {
+                let _ = server.kill();
+                return Err(CoreError::Failed(format!("The phone's sound failed to start ({other:#x})")));
+            }
+        }
+        let stopped = Arc::new(AtomicBool::new(false));
+        {
+            let mut audio = audio.try_clone()?;
+            thread::spawn(move || {
+                let mut header = [0u8; 12];
+                let mut bytes = Vec::new();
+                let mut samples = Vec::new();
+                while audio.read_exact(&mut header).is_ok() {
+                    let size = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
+                    bytes.resize(size, 0);
+                    if audio.read_exact(&mut bytes).is_err() {
+                        break;
+                    }
+                    // Config packets (the top bit of the first header word) carry no samples.
+                    if header[0] & 0x80 != 0 {
+                        continue;
+                    }
+                    samples.clear();
+                    samples.extend(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+                    on_samples(Some(&samples));
+                }
+                on_samples(None);
+            });
+        }
+        Ok(Audio { server: Mutex::new(server), socket: audio, stopped })
+    }
+}
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        let _ = self.socket.shutdown(Shutdown::Both);
+        let _ = self.server.lock().unwrap().kill();
+    }
+}
+
 fn free_port() -> Result<u16> {
     Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn display_ids() {
+        assert_eq!(super::parse_display_id("[server] INFO: New display: 1000x600/320 (id=14)"), Some(14));
+        assert_eq!(super::parse_display_id("[server] INFO: Device: Xiaomi"), None);
+    }
+
     use super::*;
 
     #[test]
