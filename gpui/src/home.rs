@@ -301,7 +301,7 @@ impl Home {
 
     fn screenshot(&mut self, cx: &mut Context<Self>) {
         let Some(serial) = self.current.as_ref().map(|c| c.serial.clone()) else { return };
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_default();
         let path = home.join("Desktop").join(format!("Phone {}.png", chrono::Local::now().format("%Y-%m-%d at %H.%M.%S")));
         let core = self.core.clone();
         cx.spawn(async move |this, cx| {
