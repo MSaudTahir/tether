@@ -66,15 +66,15 @@ Roughly in order:
    Notifications open in their app's window; with Tether
    Buddy they open the exact chat there and get their buttons, replies and clearing. It also has
    file explorers for the phone and the computer (drag files between them to copy) and a Settings
-   app for the phone's network, display and sound settings. Built and run on macOS only; not yet
-   built for Linux or Windows. Buddy 3's notification buttons, replies, clearing, album art and
-   seeking are built but not yet tried on a phone. Next: multi-touch, reopening last session's
+   app for the phone's network, display and sound settings. Run on macOS; CI builds it for Linux
+   and Windows, where it hasn't been tried yet. Buddy 3's album art and seeking work on a phone;
+   its notification buttons, replies and clearing haven't been tried yet. Next: multi-touch, reopening last session's
    windows, and folding it into the Tether apps.
 5. **One Tether in GPUI**: replace the native apps (SwiftUI, WinUI, GTK) with the GPUI app in
    [`gpui/`](gpui/), so all three computers share one UI. On macOS it already does what the
    native app does (phones, pairing, setup, details, clipboard, notifications, apps, photos, files,
-   settings), with the Desktop mode inside it, and replaces it locally. Still to do: build and run
-   it on Linux and Windows, a first-run walkthrough like the native apps', installing Tether
+   settings), with the Desktop mode inside it, and replaces it locally. CI builds and tests it on Linux
+   and Windows too. Still to do: run it there and fix what turns up, a first-run walkthrough like the native apps', installing Tether
    updates in the app (it links to them), then switching the releases and CI over and retiring
    the native apps.
 
