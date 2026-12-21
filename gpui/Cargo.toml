@@ -19,6 +19,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 trash = "5.4.2"
 cpal = "0.18.2"
+# GPUI reports its errors (a window that fails to open, a missing GPU driver) through `log`.
+log = "0.4"
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 
 [profile.release]
 lto = "thin"
@@ -27,6 +30,11 @@ lto = "thin"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-video = { version = "=0.3.2", default-features = false }
 objc2-core-foundation = { version = "=0.3.2", default-features = false }
+
+# gpui_platform leaves out GPUI's Linux display backends unless asked: without these the app runs
+# headless, with no window.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
 
 [dev-dependencies]
 # Checks the icons parse, with the SVG parser GPUI draws them with.

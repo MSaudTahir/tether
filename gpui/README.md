@@ -8,7 +8,8 @@ phone runs as an Android-style desktop.
 
 Run on macOS so far. CI (`.github/workflows/gpui.yml`) builds and tests it on Linux (x64),
 Windows (x64 and ARM64) and macOS and keeps the binaries as artifacts, but it hasn't been run on
-Linux or Windows yet. The releases still ship the native apps.
+Linux or Windows yet. The releases still ship the native apps. It prints warnings and errors to
+the terminal; `RUST_LOG=info` (or `debug`) shows more.
 
 ```bash
 cd gpui

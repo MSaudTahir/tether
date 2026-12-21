@@ -37,6 +37,8 @@ pub fn data_dir() -> std::path::PathBuf {
 }
 
 fn main() {
+    // Warnings and errors to the terminal; RUST_LOG=info (or debug) shows more.
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let data_dir = data_dir();
     let core: Arc<Core> = Core::new(data_dir.to_string_lossy().into());
     let wanted = std::env::args().nth(1).filter(|a| !a.starts_with("-psn"));
