@@ -42,7 +42,7 @@ phone itself (no scrcpy windows), with hardware video decoding on macOS. It does
 do, and adds a **Desktop mode**: the phone runs as an Android-style desktop, with a taskbar, a
 launcher, quick settings, what's playing, notifications, file explorers for both the phone and the
 computer, Preview, and the phone's sound on the computer. Each app gets a window that snaps,
-resizes and pops out. It runs on macOS but isn't in the releases yet. Build it from
+resizes and pops out. It runs on macOS and Linux but isn't in the releases yet. Build it from
 [`gpui/`](gpui/) (see its README) and see ROADMAP.md item 5.
 
 [`python/`](python/) has the original Qt version this grew out of; it's no longer maintained.

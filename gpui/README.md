@@ -6,9 +6,9 @@ draws the phone itself instead of opening scrcpy's windows: the core's scrcpy cl
 H.264 video and sends input back. It includes the Desktop mode (ROADMAP.md item 4), where the
 phone runs as an Android-style desktop.
 
-Run on macOS so far. CI (`.github/workflows/gpui.yml`) builds and tests it on Linux (x64),
+Runs on macOS and Linux (Fedora). CI (`.github/workflows/gpui.yml`) builds and tests it on Linux (x64),
 Windows (x64 and ARM64) and macOS and keeps the binaries as artifacts, but it hasn't been run on
-Linux or Windows yet. The releases still ship the native apps. It prints warnings and errors to
+Windows yet. The releases still ship the native apps. It prints warnings and errors to
 the terminal; `RUST_LOG=info` (or `debug`) shows more.
 
 ```bash
@@ -114,5 +114,5 @@ Icons are Tether's own vector glyphs (`src/icons.rs`).
   compressed), which is fine over USB and good Wi-Fi.
 - Hardware decoding is macOS only; Windows (Media Foundation) and Linux (VA-API) decode in software,
   where each frame is uploaded as a new image.
-- Run on macOS only; on Linux and Windows it builds and its tests pass in CI, but it hasn't been
-  tried there.
+- Mostly tried on macOS. It runs on Fedora, but not every feature has been checked there. On Windows
+  it builds and its tests pass in CI, but it hasn't been tried.
