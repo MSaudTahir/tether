@@ -25,7 +25,11 @@ use crate::{CoreError, Result};
 
 /// The scrcpy version whose server protocol this speaks.
 pub const SERVER_VERSION: &str = "5.0.1";
-const DEVICE_SERVER_PATH: &str = "/data/local/tmp/tether-scrcpy-server.jar";
+/// Where a connection's copy of the server goes on the phone. One each: the server deletes its file
+/// once it's running, which would take a shared one from under another that's just starting.
+fn device_server_path(scid: u32) -> String {
+    format!("/data/local/tmp/tether-scrcpy-server-{scid:08x}.jar")
+}
 const CODEC_H264: u32 = 0x6832_3634;
 
 /// One decoded picture, RGBA, row after row.
@@ -115,10 +119,11 @@ impl Client {
     /// the longer side of the video (0 = the phone's own size). Frames and the end of the stream are
     /// passed to `on_event` on a background thread.
     pub(crate) fn start(adb: Adb, serial: &str, server_path: &str, options: &Options, on_event: impl Fn(Event) + Send + 'static) -> Result<Client> {
-        adb.run(Some(serial), &["push", server_path, DEVICE_SERVER_PATH], Duration::from_secs(30))?;
+        let scid = random_scid();
+        let device_server = device_server_path(scid);
+        adb.run(Some(serial), &["push", server_path, &device_server], Duration::from_secs(30))?;
 
         // A forward tunnel: the server listens on the phone and we connect through adb.
-        let scid = random_scid();
         let socket = format!("localabstract:scrcpy_{scid:08x}");
         let port = free_port()?;
         adb.run(Some(serial), &["forward", &format!("tcp:{port}"), &socket], Duration::from_secs(10))?;
@@ -127,7 +132,7 @@ impl Client {
             "-s".to_string(),
             serial.to_string(),
             "shell".into(),
-            format!("CLASSPATH={DEVICE_SERVER_PATH}"),
+            format!("CLASSPATH={device_server}"),
             "app_process".into(),
             "/".into(),
             "com.genymobile.scrcpy.Server".into(),
@@ -173,6 +178,8 @@ impl Client {
             Ok(pair) => pair,
             Err(e) => {
                 let _ = server.kill();
+                // It may not have got as far as deleting its file.
+                let _ = adb.run(Some(serial), &["shell", "rm", "-f", &device_server], Duration::from_secs(5));
                 return Err(e);
             }
         };
@@ -242,6 +249,20 @@ impl Client {
         msg.extend_from_slice(&button.to_be_bytes());
         msg.extend_from_slice(&buttons.to_be_bytes());
         self.send(&msg);
+    }
+
+    /// A finger, one of several: `id` tells them apart. The phone turns fingers that are down
+    /// together into one multi-touch gesture. Positions outside the video are moved to its edge, so
+    /// a finger that's down always moves and lifts.
+    pub fn finger(&self, id: u64, action: Touch, x: f32, y: f32) {
+        let (width, height) = self.size();
+        if width == 0 || height == 0 {
+            return;
+        }
+        let Some(position) = self.position(x.clamp(0.0, width as f32 - 1.0), y.clamp(0.0, height as f32 - 1.0)) else { return };
+        if let Some(msg) = finger_message(id, action, &position) {
+            self.send(&msg);
+        }
     }
 
     /// Scrolls at `(x, y)`; `dx`/`dy` are in "clicks" of a mouse wheel (positive = right/up).
@@ -456,8 +477,9 @@ pub const AUDIO_RATE: u32 = 48_000;
 
 impl Audio {
     pub(crate) fn start(adb: Adb, serial: &str, server_path: &str, on_samples: impl Fn(Option<&[i16]>) + Send + 'static) -> Result<Audio> {
-        adb.run(Some(serial), &["push", server_path, DEVICE_SERVER_PATH], Duration::from_secs(30))?;
         let scid = random_scid();
+        let device_server = device_server_path(scid);
+        adb.run(Some(serial), &["push", server_path, &device_server], Duration::from_secs(30))?;
         let socket = format!("localabstract:scrcpy_{scid:08x}");
         let port = free_port()?;
         adb.run(Some(serial), &["forward", &format!("tcp:{port}"), &socket], Duration::from_secs(10))?;
@@ -465,7 +487,7 @@ impl Audio {
             "-s".to_string(),
             serial.to_string(),
             "shell".into(),
-            format!("CLASSPATH={DEVICE_SERVER_PATH}"),
+            format!("CLASSPATH={device_server}"),
             "app_process".into(),
             "/".into(),
             "com.genymobile.scrcpy.Server".into(),
@@ -494,6 +516,7 @@ impl Audio {
             if start.elapsed() > Duration::from_secs(10) {
                 let _ = server.kill();
                 let _ = adb.run(Some(serial), &["forward", "--remove", &format!("tcp:{port}")], Duration::from_secs(5));
+                let _ = adb.run(Some(serial), &["shell", "rm", "-f", &device_server], Duration::from_secs(5));
                 return Err(CoreError::Failed("The phone's sound didn't start".into()));
             }
             thread::sleep(Duration::from_millis(100));
@@ -546,6 +569,22 @@ impl Drop for Audio {
     }
 }
 
+/// scrcpy's touch message for a finger: no mouse buttons. Fingers don't hover.
+fn finger_message(id: u64, action: Touch, position: &[u8]) -> Option<Vec<u8>> {
+    let (action, pressure) = match action {
+        Touch::Down => (0u8, 0xffffu16),
+        Touch::Up => (1, 0),
+        Touch::Move => (2, 0xffff),
+        Touch::Hover => return None,
+    };
+    let mut msg = vec![2u8, action];
+    msg.extend_from_slice(&id.to_be_bytes());
+    msg.extend_from_slice(position);
+    msg.extend_from_slice(&pressure.to_be_bytes());
+    msg.extend_from_slice(&[0; 8]); // action button, buttons
+    Some(msg)
+}
+
 fn free_port() -> Result<u16> {
     Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
@@ -559,6 +598,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn finger_messages() {
+        // scrcpy's INJECT_TOUCH_EVENT is 32 bytes: type, action, id, position (12), pressure, buttons.
+        let msg = finger_message(7, Touch::Down, &[9; 12]).unwrap();
+        assert_eq!(msg.len(), 32);
+        assert_eq!(msg[..2], [2, 0]);
+        assert_eq!(msg[2..10], 7u64.to_be_bytes());
+        assert_eq!(msg[22..24], [0xff, 0xff]);
+        assert_eq!(finger_message(7, Touch::Up, &[9; 12]).unwrap()[22..24], [0, 0]);
+        assert!(finger_message(7, Touch::Hover, &[9; 12]).is_none());
+    }
 
     #[test]
     fn scroll_encoding() {

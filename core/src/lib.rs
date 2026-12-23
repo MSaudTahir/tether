@@ -881,6 +881,28 @@ impl Core {
         client::Audio::start(self.adb()?, serial, &server.to_string_lossy(), on_samples)
     }
 
+    /// What's wrong with the scrcpy in use for Tether's own client (missing, or another version than
+    /// it speaks), or None if it's fine. Runs scrcpy unless it's Tether's own download.
+    pub fn client_problem(&self) -> Option<String> {
+        self.client_server().err().map(|e| e.to_string())
+    }
+
+    /// Downloads the scrcpy version Tether's client speaks and uses it. Not the newest one: each
+    /// version of the server only talks to its own client.
+    pub fn install_client_scrcpy(&self) -> Result<()> {
+        let release = self
+            .tools
+            .release(&format!("v{}", client::SERVER_VERSION))?
+            .ok_or_else(|| CoreError::Failed(format!("There's no prebuilt scrcpy for this computer. Install scrcpy {} and choose it.", client::SERVER_VERSION)))?;
+        self.tools.install(&release)?;
+        let mut config = self.config();
+        if !config.scrcpy.is_empty() {
+            config.scrcpy = String::new();
+            self.save_config(config)?;
+        }
+        Ok(())
+    }
+
     /// scrcpy's server, checked to be the version the client speaks.
     fn client_server(&self) -> Result<PathBuf> {
         let scrcpy = PathBuf::from(self.scrcpy_path().ok_or_else(|| CoreError::Failed("scrcpy isn't installed. Open Setup.".into()))?);
@@ -890,15 +912,14 @@ impl Core {
             .into_iter()
             .find(|p| p.is_file())
             .ok_or_else(|| CoreError::Failed("Can't find scrcpy-server next to scrcpy.".into()))?;
-        let version = self.scrcpy_version_of(&scrcpy);
-        if version.as_deref().is_some_and(|v| v != client::SERVER_VERSION) {
-            return Err(CoreError::Failed(format!(
-                "Tether's client speaks scrcpy {}, but scrcpy {} is in use.",
-                client::SERVER_VERSION,
-                version.unwrap_or_default()
-            )));
+        // Tether's own download is in a folder named after its version.
+        let downloaded = self.tools.bundled_file("scrcpy").is_some_and(|p| p == scrcpy);
+        let version = if downloaded { self.tools.installed_version() } else { self.scrcpy_version_of(&scrcpy) };
+        match version {
+            Some(version) if version == client::SERVER_VERSION => Ok(server),
+            Some(version) => Err(CoreError::Failed(format!("Tether works with scrcpy {}, but scrcpy {version} is in use.", client::SERVER_VERSION))),
+            None => Err(CoreError::Failed(format!("The scrcpy at {} doesn't run. Tether works with scrcpy {}.", scrcpy.display(), client::SERVER_VERSION))),
         }
-        Ok(server)
     }
 
     fn scrcpy_version_of(&self, scrcpy: &std::path::Path) -> Option<String> {

@@ -46,6 +46,8 @@ pub enum SettingsEvent {
     Wallpaper(usize),
     /// The software-decoding switch changed (saved by the desktop).
     Decoding,
+    /// Whether to reopen the last session's windows.
+    Reopen(bool),
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -55,15 +57,17 @@ pub struct SettingsView {
     section: Section,
     adb: Option<AdbStatus>,
     wallpaper: usize,
+    /// The desktop's "reopen windows" switch; None outside the desktop, which has no such setting.
+    reopen: Option<bool>,
     status: Option<String>,
     confirm_reboot: bool,
 }
 
 impl SettingsView {
-    pub fn new(phone: Entity<Phone>, section: Section, wallpaper: usize, cx: &mut Context<Self>) -> Self {
+    pub fn new(phone: Entity<Phone>, section: Section, wallpaper: usize, reopen: Option<bool>, cx: &mut Context<Self>) -> Self {
         cx.observe(&phone, |_, _, cx| cx.notify()).detach();
         phone.update(cx, |phone, cx| phone.refresh_quick(cx));
-        let mut view = SettingsView { phone, section, adb: None, wallpaper, status: None, confirm_reboot: false };
+        let mut view = SettingsView { phone, section, adb: None, wallpaper, reopen, status: None, confirm_reboot: false };
         view.refresh(cx);
         view
     }
@@ -355,6 +359,20 @@ impl SettingsView {
             .flex_col()
             .gap_4()
             .child(group("Wallpaper").child(swatches))
+            .children(self.reopen.map(|on| {
+                group("Windows").child(
+                    row("apps", "Reopen windows", "Start with the windows that were open last time")
+                        .id("reopen")
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(ui::ROW_HOVER)))
+                        .child(ui::switch(on))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.reopen = Some(!on);
+                            cx.emit(SettingsEvent::Reopen(!on));
+                            cx.notify();
+                        })),
+                )
+            }))
             .child(
                 group("Video").child(
                     row("memory", "Hardware decoding", if cfg!(target_os = "macos") { "Decode on the GPU with VideoToolbox: much less CPU. Applies to windows opened next." } else { "Not built for this system yet: video is decoded in software." })
@@ -375,7 +393,8 @@ impl SettingsView {
                     .child(row("folder_outline", "⌘E · ⇧⌘E", "Phone files · this computer's files"))
                     .child(row("settings", "⌘,", "Settings"))
                     .child(row("close", "⌘W · ⌘M", "Close · minimise the front window"))
-                    .child(row("nav_back", "Esc", "Back, in a phone window")),
+                    .child(row("nav_back", "Esc", "Back, in a phone window"))
+                    .child(row("phone", if cfg!(target_os = "macos") { "Trackpad pinch · ⌥-drag" } else { "Trackpad pinch · Ctrl-drag" }, "Pinch with two fingers, in a phone window")),
             )
     }
 

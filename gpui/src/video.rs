@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, img, prelude::*, px, rgb, Bounds, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent, SharedString, Window,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, PinchEvent, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent, SharedString, TouchPhase, Window,
 };
 use smallvec::smallvec;
 use tether_core::client::{Client, Event, NavKey, Options, Picture, Touch};
@@ -28,6 +28,30 @@ enum Shown {
     Image(Arc<RenderImage>),
 }
 
+/// Two fingers held on the phone, from a trackpad pinch or a modifier-drag. In video pixels.
+struct Pinch {
+    fingers: [(f32, f32); 2],
+    /// A trackpad pinch: its centre and half the distance between the fingers.
+    trackpad: Option<((f32, f32), f32)>,
+    last: Instant,
+}
+
+/// Ids of the two fingers (any but scrcpy's own, which count down from u64::MAX).
+const FINGERS: [u64; 2] = [1, 2];
+
+/// Two fingers `spread` either side of `center`, on a diagonal.
+fn around(center: (f32, f32), spread: f32) -> [(f32, f32); 2] {
+    let d = spread * std::f32::consts::FRAC_1_SQRT_2;
+    [(center.0 - d, center.1 + d), (center.0 + d, center.1 - d)]
+}
+
+/// How far from the centre a trackpad pinch starts, and how close and far it can go, for a video
+/// of `size`. Past those the fingers lift and start over, so one long pinch keeps zooming.
+fn spreads(size: (u32, u32)) -> (f32, f32, f32) {
+    let side = size.0.min(size.1) as f32;
+    (side * 0.18, side * 0.05, side * 0.45)
+}
+
 /// Decode new windows in software (OpenH264) instead of on the GPU: Settings ▸ Desktop.
 pub static SOFTWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -42,6 +66,7 @@ pub struct VideoView {
     display_size: (u32, u32),
     resize_since: Option<((u32, u32), Instant)>,
     pressed: bool,
+    pinch: Option<Pinch>,
     pub status: SharedString,
     pub fps: f32,
     fps_count: (Instant, u32),
@@ -113,12 +138,18 @@ impl VideoView {
             display_size: size,
             resize_since: None,
             pressed: false,
+            pinch: None,
             status: "Connecting…".into(),
             fps: 0.0,
             fps_count: (Instant::now(), 0),
             closed: false,
             focus: cx.focus_handle(),
         }
+    }
+
+    /// True once connecting has worked or failed.
+    pub fn settled(&self) -> bool {
+        self.client.is_some() || self.closed
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -179,7 +210,65 @@ impl VideoView {
             self.closed = true;
             cx.notify();
         }
+        // A trackpad pinch whose end never came (the pointer left, say): lift the fingers.
+        if self.pinch.as_ref().is_some_and(|p| p.trackpad.is_some() && p.last.elapsed() > Duration::from_millis(800)) {
+            self.lift_fingers();
+        }
         self.follow_size(window);
+    }
+
+    /// Puts two fingers down, or moves them there if they already are.
+    fn put_fingers(&mut self, fingers: [(f32, f32); 2], trackpad: Option<((f32, f32), f32)>) {
+        let Some(client) = &self.client else { return };
+        let action = if self.pinch.is_some() { Touch::Move } else { Touch::Down };
+        for (id, (x, y)) in FINGERS.into_iter().zip(fingers) {
+            client.finger(id, action, x, y);
+        }
+        self.pinch = Some(Pinch { fingers, trackpad, last: Instant::now() });
+    }
+
+    fn lift_fingers(&mut self) {
+        let (Some(pinch), Some(client)) = (self.pinch.take(), &self.client) else { return };
+        for (id, (x, y)) in FINGERS.into_iter().zip(pinch.fingers) {
+            client.finger(id, Touch::Up, x, y);
+        }
+    }
+
+    /// Modifier-drag: one finger under the mouse, the other mirrored through the middle of the
+    /// screen, as in scrcpy.
+    fn mirrored(&self, position: Point<Pixels>) -> Option<[(f32, f32); 2]> {
+        let (x, y) = self.to_phone(position)?;
+        let (_, size) = self.video_rect()?;
+        Some([(x, y), (size.0 as f32 - x, size.1 as f32 - y)])
+    }
+
+    /// A trackpad pinch: two fingers around the pointer that move apart or together.
+    fn trackpad_pinch(&mut self, event: &PinchEvent, _: &mut Window, _: &mut Context<Self>) {
+        if self.pressed || self.pinch.as_ref().is_some_and(|p| p.trackpad.is_none()) {
+            return;
+        }
+        if matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            return self.lift_fingers();
+        }
+        // Nothing until it moves: two fingers down and up is a gesture of its own (zoom out, in maps).
+        if event.delta == 0.0 {
+            return;
+        }
+        let Some((_, size)) = self.video_rect() else { return };
+        let (start, min, max) = spreads(size);
+        let (center, spread) = match self.pinch.as_ref().and_then(|p| p.trackpad) {
+            Some(held) => held,
+            None => {
+                let Some(center) = self.to_phone(event.position) else { return };
+                self.put_fingers(around(center, start), Some((center, start)));
+                (center, start)
+            }
+        };
+        let spread = spread * (1.0 + event.delta).clamp(0.5, 2.0);
+        self.put_fingers(around(center, spread), Some((center, spread)));
+        if !(min..=max).contains(&spread) {
+            self.lift_fingers();
+        }
     }
 
     /// Resizes an app's display to the view once the view has kept a new size for a moment (each
@@ -230,6 +319,14 @@ impl VideoView {
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        // Ctrl-drag pinches (Option-drag on the Mac, where Ctrl-click is a right click).
+        if event.modifiers.control || event.modifiers.alt {
+            if let Some(fingers) = self.mirrored(event.position) {
+                self.lift_fingers();
+                self.put_fingers(fingers, None);
+            }
+            return;
+        }
         if let (Some(client), Some((x, y))) = (&self.client, self.to_phone(event.position)) {
             self.pressed = true;
             client.touch(Touch::Down, x, y);
@@ -237,17 +334,38 @@ impl VideoView {
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        if self.pinch.as_ref().is_some_and(|p| p.trackpad.is_none()) {
+            return self.lift_fingers();
+        }
+        self.release(event.position);
+    }
+
+    /// Ends the press under way, if there is one.
+    fn release(&mut self, position: Point<Pixels>) {
         if !self.pressed {
             return;
         }
         self.pressed = false;
-        if let (Some(client), Some((x, y)), Some((_, size))) = (&self.client, self.to_phone(event.position), self.video_rect()) {
+        if let (Some(client), Some((x, y)), Some((_, size))) = (&self.client, self.to_phone(position), self.video_rect()) {
             // Released outside: end the touch at the edge so Android doesn't keep it down.
             client.touch(Touch::Up, x.clamp(0.0, size.0 as f32 - 1.0), y.clamp(0.0, size.1 as f32 - 1.0));
         }
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, _: &mut Context<Self>) {
+        if let Some(pinch) = &self.pinch {
+            if pinch.trackpad.is_none() {
+                match self.mirrored(event.position) {
+                    Some(fingers) if event.pressed_button == Some(MouseButton::Left) => self.put_fingers(fingers, None),
+                    // Let go outside the view, which didn't hear of it.
+                    _ => self.lift_fingers(),
+                }
+            }
+            return;
+        }
+        if event.pressed_button.is_none() {
+            self.release(event.position);
+        }
         let (Some(client), Some((x, y))) = (&self.client, self.to_phone(event.position)) else { return };
         if self.pressed && event.pressed_button == Some(MouseButton::Left) {
             client.touch(Touch::Move, x, y);
@@ -331,11 +449,28 @@ impl Render for VideoView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_scroll(cx.listener(Self::scroll))
+            .on_pinch(cx.listener(Self::trackpad_pinch))
             .on_key_down(cx.listener(Self::key_down))
             // Right click is Back and middle click Home, as in scrcpy.
             .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, _| this.press(NavKey::Back)))
             .on_mouse_down(MouseButton::Middle, cx.listener(|this, _, _, _| this.press(NavKey::Home)))
             .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full())
             .child(content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinch_fingers() {
+        let center = (500.0, 1000.0);
+        let [a, b] = around(center, 100.0);
+        assert_eq!(((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), center);
+        let distance = ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+        assert!((distance - 200.0).abs() < 0.01);
+        let (start, min, max) = spreads((1080, 2400));
+        assert!(min < start && start < max && max * 2.0 <= 1080.0);
     }
 }

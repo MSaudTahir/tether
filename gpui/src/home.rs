@@ -8,10 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    div, img, prelude::*, px, rgb, size, AnyElement, Bounds, ClipboardItem, Context, Entity, FocusHandle, KeyDownEvent, SharedString, TitlebarOptions, Window,
+    div, img, prelude::*, px, rgb, size, AnyElement, Bounds, ClipboardItem, Context, Entity, FocusHandle, KeyDownEvent, SharedString, PathPromptOptions, TitlebarOptions, Window,
     WindowBounds, WindowHandle, WindowOptions,
 };
-use tether_core::{AdbCandidate, Core, Device, DeviceApp, Photo, RebootMode, Release};
+use tether_core::client::SERVER_VERSION;
+use tether_core::{AdbCandidate, Core, Device, DeviceApp, Photo, RebootMode};
 
 use crate::desktop::{self, Desktop};
 use crate::files::{FilesView, PreviewFile, Side};
@@ -43,6 +44,16 @@ enum Page {
     Tether,
 }
 
+/// The first-run walkthrough's steps.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd)]
+enum Step {
+    Scrcpy,
+    Adb,
+    Connect,
+}
+
+const STEPS: [Step; 3] = [Step::Scrcpy, Step::Adb, Step::Connect];
+
 /// The Wi-Fi pairing form's fields.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Field {
@@ -71,8 +82,12 @@ pub struct Home {
     data_dir: PathBuf,
     focus: FocusHandle,
     devices: Vec<Device>,
-    scrcpy_missing: bool,
+    /// Why phones can't be shown: no scrcpy, or one Tether's client doesn't speak to.
+    scrcpy_problem: Option<String>,
     downloading: bool,
+    download_error: Option<String>,
+    /// The walkthrough, while it's showing.
+    setup: Option<Step>,
     selected: Option<String>,
     page: Page,
     current: Option<PhonePage>,
@@ -81,7 +96,6 @@ pub struct Home {
     pairing: bool,
     notice: Option<SharedString>,
     desktops: HashMap<String, WindowHandle<Desktop>>,
-    update: Option<Release>,
     adb: Vec<AdbCandidate>,
 }
 
@@ -92,11 +106,29 @@ impl Home {
         // Phones come and go: look every two seconds.
         cx.spawn_in(window, async move |this, cx| {
             let mut wanted = wanted;
+            // The scrcpy last checked: checking can mean running it, so only when it changes.
+            let mut checked: Option<(Option<String>, Option<String>)> = None;
             loop {
                 let Ok(core) = this.read_with(cx, |this, _| this.core.clone()) else { break };
-                let (devices, missing) = cx.background_executor().spawn(async move { (core.devices().unwrap_or_default(), core.scrcpy_path().is_none()) }).await;
+                let last = checked.clone();
+                let (devices, scrcpy, problem) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let scrcpy = Some((core.scrcpy_path(), core.bundled_scrcpy_version()));
+                        let problem = (scrcpy != last).then(|| core.client_problem());
+                        (core.devices().unwrap_or_default(), scrcpy, problem)
+                    })
+                    .await;
+                checked = scrcpy;
                 let alive = this.update_in(cx, |this, window, cx| {
-                    this.scrcpy_missing = missing;
+                    if let Some(problem) = problem {
+                        // First run without a scrcpy Tether can use: fetch it right away.
+                        let fetch = problem.is_some() && this.setup == Some(Step::Scrcpy);
+                        this.scrcpy_problem = problem;
+                        if fetch {
+                            this.download_scrcpy(cx);
+                        }
+                    }
                     // Pick the phone asked for, else the first ready one, if none is picked.
                     let ready = |d: &&Device| d.state == "device";
                     let pick = match wanted.take() {
@@ -117,23 +149,17 @@ impl Home {
             }
         })
         .detach();
-        let checking = core.clone();
-        cx.spawn(async move |this, cx| {
-            let update = cx.background_executor().spawn(async move { checking.available_update().ok().flatten() }).await;
-            let _ = this.update(cx, |this, cx| {
-                this.update = update;
-                cx.notify();
-            });
-        })
-        .detach();
         let adb = core.adb_candidates();
-        Home {
+        let setup = core.needs_setup();
+        let mut home = Home {
             core,
             data_dir,
             focus,
             devices: Vec::new(),
-            scrcpy_missing: false,
+            scrcpy_problem: None,
             downloading: false,
+            download_error: None,
+            setup: None,
             selected: None,
             page: Page::Phone,
             current: None,
@@ -142,9 +168,73 @@ impl Home {
             pairing: false,
             notice: None,
             desktops: HashMap::new(),
-            update: None,
             adb,
+        };
+        if setup {
+            home.start_setup(cx);
         }
+        home
+    }
+
+    /// Shows the walkthrough.
+    fn start_setup(&mut self, cx: &mut Context<Self>) {
+        self.setup = Some(Step::Scrcpy);
+        self.adb = self.core.adb_candidates();
+        cx.notify();
+    }
+
+    fn show_step(&mut self, step: Step, cx: &mut Context<Self>) {
+        self.setup = Some(step);
+        // The downloaded scrcpy brings an adb with it.
+        self.adb = self.core.adb_candidates();
+        cx.notify();
+    }
+
+    fn finish_setup(&mut self, page: Page, cx: &mut Context<Self>) {
+        let mut config = self.core.config();
+        config.setup_done = true;
+        if let Err(e) = self.core.save_config(config) {
+            self.show_notice(format!("Couldn't save the settings: {e}"), cx);
+        }
+        self.setup = None;
+        self.page = page;
+        cx.notify();
+    }
+
+    /// Picks a scrcpy that's already on this computer.
+    fn choose_scrcpy(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Use This scrcpy".into()) });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let Ok(core) = this.read_with(cx, |this, _| this.core.clone()) else { return };
+            // Try it, and go back if it's not one Tether can use.
+            let problem = cx
+                .background_executor()
+                .spawn(async move {
+                    let old = core.config();
+                    let mut config = old.clone();
+                    config.scrcpy = path.to_string_lossy().into_owned();
+                    core.save_config(config).map_err(|e| e.to_string())?;
+                    match core.client_problem() {
+                        None => Ok(()),
+                        Some(problem) => {
+                            let _ = core.save_config(old);
+                            Err(problem)
+                        }
+                    }
+                })
+                .await
+                .err();
+            let _ = this.update(cx, |this, cx| {
+                if problem.is_none() {
+                    this.scrcpy_problem = None;
+                }
+                this.download_error = problem;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn select(&mut self, serial: String, _window: &mut Window, cx: &mut Context<Self>) {
@@ -162,7 +252,7 @@ impl Home {
         let phone = cx.new(|cx| Phone::new(core.clone(), serial.clone(), cx));
         let files = cx.new(|cx| FilesView::new(core.clone(), serial.clone(), Side::Phone, cx));
         cx.subscribe(&files, |_, _, event: &PreviewFile, cx| desktop::open_preview_window(event.file.clone(), event.siblings.clone(), cx)).detach();
-        let settings = cx.new(|cx| SettingsView::new(phone.clone(), Section::Network, 0, cx));
+        let settings = cx.new(|cx| SettingsView::new(phone.clone(), Section::Network, 0, None, cx));
         cx.observe(&phone, |_, _, cx| cx.notify()).detach();
         self.current = Some(PhonePage { serial, phone, tab: Tab::Overview, apps: None, show_system: false, picked_app: None, confirm: None, photos: None, files, settings });
         cx.notify();
@@ -251,6 +341,7 @@ impl Home {
             }
         }
         let name = self.device_name(cx);
+        let model = self.devices.iter().find(|d| d.serial == serial).map(|d| d.label.clone()).unwrap_or_else(|| name.clone());
         let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -260,7 +351,7 @@ impl Home {
         };
         let (core, data_dir) = (self.core.clone(), self.data_dir.clone());
         let key = serial.clone();
-        let opening = cx.open_window(options, move |window, cx| cx.new(|cx| Desktop::new(core, serial, name, data_dir, window, cx)));
+        let opening = cx.open_window(options, move |window, cx| cx.new(|cx| Desktop::new(core, serial, name, model, data_dir, window, cx)));
         cx.spawn(async move |this, cx| {
             if let Ok(handle) = opening.await {
                 let _ = this.update(cx, |this, _| this.desktops.insert(key, handle));
@@ -365,21 +456,28 @@ impl Home {
     }
 
     fn download_scrcpy(&mut self, cx: &mut Context<Self>) {
+        if self.downloading {
+            return;
+        }
         self.downloading = true;
+        self.download_error = None;
         let core = self.core.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let release = core.latest_release().map_err(|e| e.to_string())?.ok_or("No scrcpy release found for this computer")?;
-                    core.install_scrcpy(release).map_err(|e| e.to_string())
+                    core.install_client_scrcpy().map_err(|e| e.to_string())?;
+                    core.client_problem().map_or(Ok(()), Err)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.downloading = false;
                 match result {
-                    Ok(()) => this.scrcpy_missing = false,
-                    Err(e) => this.show_notice(format!("Couldn't download scrcpy: {e}"), cx),
+                    Ok(()) => {
+                        this.scrcpy_problem = None;
+                        this.show_notice(format!("scrcpy {SERVER_VERSION} is ready"), cx);
+                    }
+                    Err(e) => this.download_error = Some(format!("Couldn't download scrcpy: {e}")),
                 }
                 cx.notify();
             });
@@ -875,8 +973,13 @@ impl Home {
     }
 
     fn tether_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let adb = self.adb_choices(Self::card("adb").child(div().text_sm().text_color(rgb(ui::DIM)).child("Which adb Tether talks to phones with.")), cx);
+        self.tether_cards(adb, cx)
+    }
+
+    /// The adbs found on this computer, to pick one, added to `adb`.
+    fn adb_choices(&self, mut adb: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         let config = self.core.config();
-        let mut adb = Self::card("adb").child(div().text_sm().text_color(rgb(ui::DIM)).child("Which adb Tether talks to phones with."));
         let choices = std::iter::once(("auto".to_string(), "Automatic".to_string())).chain(self.adb.iter().map(|c| (c.source.clone(), format!("{} · {}", c.source, c.path))));
         for (i, (value, label)) in choices.enumerate() {
             let on = config.adb == value;
@@ -897,7 +1000,11 @@ impl Home {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_adb(value.clone(), cx))),
             );
         }
-        adb = adb.child(div().child(button("restart-adb", "Restart adb").on_click(cx.listener(|this, _, _, cx| {
+        adb
+    }
+
+    fn tether_cards(&self, adb: gpui::Div, cx: &mut Context<Self>) -> AnyElement {
+        let adb = adb.child(div().child(button("restart-adb", "Restart adb").on_click(cx.listener(|this, _, _, cx| {
             let core = this.core.clone();
             this.show_notice("Restarting adb…".into(), cx);
             cx.spawn(async move |this, cx| {
@@ -908,15 +1015,13 @@ impl Home {
         }))));
         let scrcpy = Self::card("scrcpy")
             .child(Self::row("In use", self.core.scrcpy_path().unwrap_or_else(|| "Not installed".into())))
-            .child(div().child(button("redownload", if self.downloading { "Downloading…" } else { "Download the latest" }).on_click(cx.listener(|this, _, _, cx| this.download_scrcpy(cx)))));
+            .child(Self::row("Works with", format!("scrcpy {SERVER_VERSION}")))
+            .children(self.download_error.clone().map(|e| div().text_sm().text_color(rgb(ui::DANGER)).child(e)))
+            .child(div().child(button("redownload", if self.downloading { "Downloading…".to_string() } else { format!("Download scrcpy {SERVER_VERSION} again") }).on_click(cx.listener(|this, _, _, cx| this.download_scrcpy(cx)))));
         let about = Self::card("About Tether")
             .child(Self::row("Version", env!("CARGO_PKG_VERSION").to_string()))
-            .child(Self::row("Update", self.update.as_ref().map(|r| format!("{} is available", r.version)).unwrap_or_else(|| "Up to date".into())))
-            .children(self.update.as_ref().map(|r| {
-                let url = r.url.clone();
-                div().child(filled_button("get-update", "Get the update", false).on_click(move |_, _, cx| cx.open_url(&url)))
-            }))
-            .child(Self::row("Folder", self.data_dir.to_string_lossy().into_owned()));
+            .child(Self::row("Folder", self.data_dir.to_string_lossy().into_owned()))
+            .child(div().child(button("setup-again", "Show the setup again").on_click(cx.listener(|this, _, _, cx| this.start_setup(cx)))));
         div()
             .id("tether-settings")
             .size_full()
@@ -930,6 +1035,138 @@ impl Home {
             .child(adb)
             .child(scrcpy)
             .child(about)
+            .into_any_element()
+    }
+
+    /// The first-run walkthrough: get scrcpy, pick an adb, connect a phone.
+    fn setup_page(&self, step: Step, cx: &mut Context<Self>) -> AnyElement {
+        let mut dots = div().flex().gap_2();
+        for s in STEPS {
+            dots = dots.child(div().w(px(36.0)).h(px(5.0)).rounded_full().bg(rgb(if s <= step { ui::ACCENT } else { ui::TONAL })));
+        }
+        let (glyph, title, text) = match step {
+            Step::Scrcpy => ("download", "Get scrcpy", "Tether shows your phone with scrcpy's server. It's free and open source, and nothing is installed on the phone."),
+            Step::Adb => ("cable", "Choose adb", "adb is how this computer talks to the phone. If you use Android Studio, sharing its adb avoids conflicts."),
+            Step::Connect => ("phone", "Connect your phone", "You can skip this and connect, or pair over Wi-Fi, later."),
+        };
+        let good = |text: String| div().flex().items_center().justify_center().gap_2().text_sm().child(icon("check", 18.0, 0x8bd88f)).child(text);
+        let waiting = |text: String| div().text_sm().text_center().text_color(rgb(ui::DIM)).child(text);
+        let body: AnyElement = match step {
+            Step::Scrcpy => {
+                let problem = self.download_error.clone().or_else(|| self.scrcpy_problem.clone());
+                if self.downloading {
+                    waiting(format!("Downloading scrcpy {SERVER_VERSION}…")).into_any_element()
+                } else if let Some(problem) = problem {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_3()
+                        .child(div().text_sm().text_center().text_color(rgb(ui::DANGER)).child(problem))
+                        .child(button("setup-download", format!("Download scrcpy {SERVER_VERSION}")).on_click(cx.listener(|this, _, _, cx| this.download_scrcpy(cx))))
+                        .into_any_element()
+                } else {
+                    good(format!("scrcpy {SERVER_VERSION} is ready")).into_any_element()
+                }
+            }
+            Step::Adb => {
+                let list = self.adb_choices(div().flex().flex_col().gap_1(), cx);
+                if self.adb.is_empty() {
+                    list.child(waiting("No adb was found. Go back and download scrcpy, which comes with one.".into())).into_any_element()
+                } else {
+                    list.into_any_element()
+                }
+            }
+            Step::Connect => {
+                let numbered = |n: &'static str, text: &'static str| {
+                    div()
+                        .flex()
+                        .gap_3()
+                        .text_sm()
+                        .child(div().size(px(22.0)).flex_none().rounded_full().bg(rgb(ui::SELECTED)).flex().items_center().justify_center().text_xs().child(n))
+                        .child(div().flex_1().min_w_0().child(text))
+                };
+                let status = if let Some(d) = self.devices.iter().find(|d| d.state == "device") {
+                    good(format!("{} is connected", d.label))
+                } else if let Some(d) = self.devices.first() {
+                    waiting(format!("Found {}. Tap Allow on the phone.", d.label))
+                } else {
+                    waiting("Waiting for a phone…".into())
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(numbered("1", "On the phone, open Settings → About phone and tap Build number 7 times."))
+                    .child(numbered("2", "Go to Settings → System → Developer options and turn on USB debugging."))
+                    .child(numbered("3", "Plug the phone in and tap Allow on the “Allow USB debugging?” prompt."))
+                    .child(div().pt_2().child(status))
+                    .into_any_element()
+            }
+        };
+        let blocked = step == Step::Scrcpy && (self.downloading || self.scrcpy_problem.is_some());
+        let left = match step {
+            Step::Scrcpy => button("setup-own", "Use my own scrcpy…").on_click(cx.listener(|this, _, _, cx| this.choose_scrcpy(cx))),
+            Step::Adb => button("setup-back", "Back").on_click(cx.listener(|this, _, _, cx| this.show_step(Step::Scrcpy, cx))),
+            Step::Connect => button("setup-back", "Back").on_click(cx.listener(|this, _, _, cx| this.show_step(Step::Adb, cx))),
+        };
+        let next = match step {
+            Step::Connect => filled_button("setup-next", "Finish", false).on_click(cx.listener(|this, _, _, cx| this.finish_setup(Page::Phone, cx))),
+            _ => filled_button("setup-next", "Continue", false)
+                .when(blocked, |b| b.opacity(0.4))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !blocked {
+                        this.show_step(if step == Step::Scrcpy { Step::Adb } else { Step::Connect }, cx);
+                    }
+                })),
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_6()
+            .p_8()
+            .child(dots)
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(540.0))
+                    .p_8()
+                    .rounded_3xl()
+                    .bg(rgb(ui::PANEL))
+                    .flex()
+                    .flex_col()
+                    .gap_5()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_3()
+                            .child(ui::app_icon(glyph, 64.0, 0x284777, 0xd6e3ff))
+                            .child(div().text_2xl().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+                            .child(div().text_sm().text_center().text_color(rgb(ui::DIM)).child(text)),
+                    )
+                    .child(body)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(left)
+                            .child(div().flex_1())
+                            .when(step == Step::Connect, |d| {
+                                d.child(button("setup-pair", "Pair over Wi-Fi").on_click(cx.listener(|this, _, window, cx| {
+                                    this.field = Field::PairAddress;
+                                    window.focus(&this.focus, cx);
+                                    this.finish_setup(Page::Pair, cx);
+                                })))
+                            })
+                            .child(next),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -986,7 +1223,9 @@ impl Home {
 
 impl Render for Home {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let main: AnyElement = if self.scrcpy_missing {
+        let main: AnyElement = if let Some(step) = self.setup {
+            self.setup_page(step, cx)
+        } else if let Some(problem) = self.scrcpy_problem.clone().filter(|_| self.page != Page::Tether) {
             div()
                 .size_full()
                 .flex()
@@ -995,8 +1234,10 @@ impl Render for Home {
                 .justify_center()
                 .gap_4()
                 .child(ui::app_icon("download", 64.0, 0x284777, 0xd6e3ff))
-                .child(div().text_xl().child("Tether needs scrcpy"))
+                .child(div().text_xl().child(format!("Tether needs scrcpy {SERVER_VERSION}")))
+                .child(div().text_sm().text_color(rgb(ui::DIM)).child(problem))
                 .child(div().text_sm().text_color(rgb(ui::DIM)).child("It shows and controls the phone. Tether can download it for you."))
+                .children(self.download_error.clone().map(|e| div().text_sm().text_color(rgb(ui::DANGER)).child(e)))
                 .child(filled_button("download", if self.downloading { "Downloading…" } else { "Download scrcpy" }, false).on_click(cx.listener(|this, _, _, cx| this.download_scrcpy(cx))))
                 .into_any_element()
         } else {
@@ -1014,7 +1255,7 @@ impl Render for Home {
             .text_color(rgb(ui::TEXT))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
-            .child(self.sidebar(cx))
+            .when(self.setup.is_none(), |d| d.child(self.sidebar(cx)))
             .child(div().flex_1().min_w_0().h_full().child(main))
             .children(self.notice.clone().map(|text| {
                 div().absolute().bottom(px(20.0)).left_0().right_0().flex().justify_center().child(div().px_4().py_2p5().rounded_2xl().bg(rgb(0xe3e2e6)).text_color(rgb(0x1b1b1f)).text_sm().shadow_lg().child(text))

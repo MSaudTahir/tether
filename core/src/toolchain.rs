@@ -70,7 +70,9 @@ impl Toolchain {
 
     /// The newest scrcpy release for this platform, or None if there's no prebuilt one.
     pub fn latest_release(&self) -> Result<Option<Release>> {
-        let Some(target) = asset_platform() else { return Ok(None) };
+        if asset_platform().is_none() {
+            return Ok(None);
+        }
         // github.com redirects .../releases/latest to the newest tag. Unlike the GitHub API, that isn't
         // rate-limited (60 requests an hour per IP), and release files have predictable names.
         let response = ureq::AgentBuilder::new().redirects(0).build().get(LATEST_RELEASE).set("User-Agent", "tether").call()?;
@@ -79,6 +81,13 @@ impl Toolchain {
             .and_then(|location| location.rsplit_once("/tag/"))
             .map(|(_, tag)| tag.to_string())
             .ok_or_else(|| fail("Couldn't find the latest scrcpy release"))?;
+        self.release(&tag)
+    }
+
+    /// The scrcpy release tagged `tag` (like "v5.0.1") for this platform, or None if it has no
+    /// prebuilt one.
+    pub fn release(&self, tag: &str) -> Result<Option<Release>> {
+        let Some(target) = asset_platform() else { return Ok(None) };
         let asset = format!("scrcpy-{target}-{tag}.{}", if cfg!(windows) { "zip" } else { "tar.gz" });
         let base = format!("{DOWNLOADS}/{tag}");
         let sums = String::from_utf8_lossy(&get(&format!("{base}/SHA256SUMS.txt"))?).into_owned();

@@ -68,15 +68,19 @@ Roughly in order:
    file explorers for the phone and the computer (drag files between them to copy) and a Settings
    app for the phone's network, display and sound settings. Tried on macOS. The app runs on Linux
    too, but this mode hasn't been checked there, and on Windows CI only builds it. Buddy 3's album art and seeking work on a phone;
-   its notification buttons, replies and clearing haven't been tried yet. Next: multi-touch, reopening last session's
-   windows, and folding it into the Tether apps.
+   its notification buttons, replies and clearing haven't been tried yet. The
+   last session's windows reopen (Settings ▸ Desktop turns that off), and a trackpad pinch or
+   Ctrl-drag (Option-drag on the Mac) pinches with two fingers. The two-finger gesture was
+   checked in Maps on a phone, the trackpad and drag themselves weren't. Next: more than two fingers.
 5. **One Tether in GPUI**: replace the native apps (SwiftUI, WinUI, GTK) with the GPUI app in
    [`gpui/`](gpui/), so all three computers share one UI. On macOS it already does what the
    native app does (phones, pairing, setup, details, clipboard, notifications, apps, photos, files,
    settings), with the Desktop mode inside it, and replaces it locally. It runs on Linux (Fedora)
    too, and CI builds and tests it on Linux and Windows. Still to do: check every feature on Linux,
-   run it on Windows, a first-run walkthrough like the native apps', installing Tether updates in the app (it links to them), then switching the releases and CI over and retiring
-   the native apps.
+   run it on Windows, then switching the releases and CI over, installing Tether updates in the
+   app (only once the releases have this app: until then an update would bring the native one back),
+   and retiring the native apps. It has a first-run walkthrough like theirs. It downloads the scrcpy
+   version its own client speaks (5.0.1), not the newest; the client still needs moving to scrcpy 5.2.
 
 ## Ideas
 

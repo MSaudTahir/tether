@@ -132,8 +132,27 @@ enum Drag {
     Resize { id: usize, start: Point<Pixels>, bounds: Bounds<Pixels>, left: bool, right: bool, bottom: bool },
 }
 
+/// A window that was open when the desktop was last used.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Open {
+    /// Its key: a place's, or "app:<package>".
+    key: String,
+    minimized: bool,
+    bounds: [f32; 4],
+    /// Where it goes back to, if it's maximized or snapped.
+    restore: Option<[f32; 4]>,
+}
+
+fn to_array(b: Bounds<Pixels>) -> [f32; 4] {
+    [f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)]
+}
+
+fn from_array([x, y, w, h]: [f32; 4]) -> Bounds<Pixels> {
+    Bounds::new(Point::new(px(x), px(y)), size(px(w), px(h)))
+}
+
 /// What the desktop remembers between runs (in Tether's data folder).
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Saved {
     pins: Vec<String>,
@@ -141,12 +160,24 @@ struct Saved {
     software_decoding: bool,
     /// Where each kind of window was last (x, y, width, height), by its key.
     windows: HashMap<String, [f32; 4]>,
+    /// Reopen the last session's windows.
+    reopen: bool,
+    /// The windows open on each phone's desktop, back to front, by the phone's model.
+    sessions: HashMap<String, Vec<Open>>,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Saved { pins: Vec::new(), wallpaper: 0, software_decoding: false, windows: HashMap::new(), reopen: true, sessions: HashMap::new() }
+    }
 }
 
 pub struct Desktop {
     core: Arc<Core>,
     serial: String,
     device_name: String,
+    /// What this phone's session is saved under: its model as adb has it, the same over USB and Wi-Fi.
+    model: String,
     data_file: PathBuf,
     handle: Option<AnyWindowHandle>,
     phone: Entity<Phone>,
@@ -154,6 +185,10 @@ pub struct Desktop {
     apps_loading: bool,
     saved: Saved,
     windows: Vec<Win>,
+    /// The last session's windows are back (or there were none). Until then the session isn't saved
+    /// over, so a phone that doesn't answer doesn't lose it.
+    restored: bool,
+    restoring: bool,
     next_id: usize,
     drag: Option<Drag>,
     launcher: bool,
@@ -175,7 +210,7 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    pub fn new(core: Arc<Core>, serial: String, device_name: String, data_dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(core: Arc<Core>, serial: String, device_name: String, model: String, data_dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let data_file = data_dir.join("gpui-desktop.json");
         let saved: Saved = std::fs::read(&data_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         video::SOFTWARE.store(saved.software_decoding, Ordering::Relaxed);
@@ -187,6 +222,7 @@ impl Desktop {
             core,
             serial,
             device_name,
+            model,
             data_file,
             handle: Some(window.window_handle()),
             phone,
@@ -194,6 +230,8 @@ impl Desktop {
             apps_loading: true,
             saved,
             windows: Vec::new(),
+            restored: false,
+            restoring: false,
             next_id: 1,
             drag: None,
             launcher: false,
@@ -264,17 +302,95 @@ impl Desktop {
         self.apps_loading = true;
         cx.spawn(async move |this, cx| {
             let apps = cx.background_executor().spawn(async move { core.apps(serial, fresh) }).await;
-            let _ = this.update(cx, |this, cx| {
+            let restore = this.update(cx, |this, cx| {
                 this.apps_loading = false;
+                let loaded = apps.is_ok();
                 if let Ok(mut apps) = apps {
                     apps.sort_by_key(|a| a.name.to_lowercase());
                     this.apps = apps;
                 }
                 cx.notify();
+                loaded && !this.restored && !std::mem::replace(&mut this.restoring, true)
             });
+            if matches!(restore, Ok(true)) {
+                Self::restore_session(this, cx).await;
+            }
         })
         .detach();
         cx.notify();
+    }
+
+    /// Reopens the last session's windows, one at a time: each phone window starts a server and an app
+    /// on the phone.
+    async fn restore_session(this: WeakEntity<Self>, cx: &mut gpui::AsyncApp) {
+        let Ok((handle, session)) = this.update(cx, |this, _| {
+            let session = if this.saved.reopen { this.saved.sessions.get(&this.model).cloned() } else { None };
+            (this.handle, session.unwrap_or_default())
+        }) else {
+            return;
+        };
+        let Some(handle) = handle else { return };
+        for open in session {
+            let opened = handle.update(cx, |_, window, cx| this.update(cx, |this, cx| this.reopen(&open, window, cx)));
+            let Ok(Ok(view)) = opened else { return };
+            let Some(view) = view else { continue };
+            for _ in 0..100 {
+                if view.read_with(cx, |view, _| view.settled()) {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+            }
+        }
+        let _ = this.update(cx, |this, _| {
+            this.restored = true;
+            this.save_session();
+        });
+    }
+
+    /// Opens one of the last session's windows where it was. Returns its video, if it shows the phone.
+    fn reopen(&mut self, open: &Open, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<VideoView>> {
+        // Already opened by hand, or uninstalled since.
+        let package = open.key.strip_prefix("app:");
+        let there = self.windows.iter().any(|w| w.key == open.key) && open.key != Place::Files.key() && open.key != Place::Computer.key();
+        if there || package.is_some_and(|p| !self.apps.iter().any(|a| a.package == p)) {
+            return None;
+        }
+        let last = self.next_id;
+        // Opening a window closes these; they may be in use while the rest come back.
+        let (launcher, panel) = (self.launcher, self.panel);
+        self.open_key(&open.key, window, cx);
+        (self.launcher, self.panel) = (launcher, panel);
+        let area = Self::area(window).size;
+        let win = self.windows.last_mut().filter(|w| w.id > last)?;
+        let b = from_array(open.bounds);
+        // Only if it still fits: the desktop may be smaller now.
+        if b.origin.x + px(80.0) <= area.width && b.origin.y >= px(0.0) && b.origin.y + px(CAPTION) <= area.height && b.size.width <= area.width && b.size.height <= area.height {
+            win.bounds = b;
+            win.restore = open.restore.map(from_array);
+        }
+        win.minimized = open.minimized;
+        cx.notify();
+        match &win.content {
+            Content::Video(view) => Some(view.clone()),
+            _ => None,
+        }
+    }
+
+    /// Notes which windows are open, for next time. Previews aren't kept: their files may be temporary.
+    fn save_session(&mut self) {
+        if !self.restored {
+            return;
+        }
+        let session: Vec<Open> = self
+            .windows
+            .iter()
+            .filter(|w| !matches!(w.content, Content::Preview(_)))
+            .map(|w| Open { key: w.key.clone(), minimized: w.minimized, bounds: to_array(w.bounds), restore: w.restore.map(to_array) })
+            .collect();
+        if self.saved.sessions.get(&self.model) != Some(&session) {
+            self.saved.sessions.insert(self.model.clone(), session);
+            self.save();
+        }
     }
 
     fn save(&self) {
@@ -341,8 +457,7 @@ impl Desktop {
     /// Remembers where a window is, for the next one of its kind.
     fn remember(&mut self, id: usize) {
         if let Some(win) = self.windows.iter().find(|w| w.id == id && w.restore.is_none()) {
-            let b = win.bounds;
-            self.saved.windows.insert(win.key.clone(), [f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)]);
+            self.saved.windows.insert(win.key.clone(), to_array(win.bounds));
             self.save();
         }
     }
@@ -372,6 +487,7 @@ impl Desktop {
         self.windows.push(win);
         self.launcher = false;
         self.panel = None;
+        self.save_session();
         cx.notify();
     }
 
@@ -383,6 +499,7 @@ impl Desktop {
         if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
             win.minimized = true;
         }
+        self.save_session();
         cx.notify();
     }
 
@@ -390,6 +507,7 @@ impl Desktop {
         self.remember(id);
         // Dropping the window's view stops its client (and the app's display).
         self.windows.retain(|w| w.id != id);
+        self.save_session();
         cx.notify();
     }
 
@@ -412,6 +530,7 @@ impl Desktop {
                 }
             }
         }
+        self.save_session();
         cx.notify();
     }
 
@@ -479,11 +598,12 @@ impl Desktop {
                 (Content::Files(view), size(px(900.0), px(580.0)))
             }
             Place::Settings => {
-                let (wallpaper, phone) = (self.saved.wallpaper, self.phone.clone());
-                let view = cx.new(|cx| SettingsView::new(phone, Section::Network, wallpaper, cx));
+                let (wallpaper, reopen, phone) = (self.saved.wallpaper, self.saved.reopen, self.phone.clone());
+                let view = cx.new(|cx| SettingsView::new(phone, Section::Network, wallpaper, Some(reopen), cx));
                 cx.subscribe(&view, |this, _, event: &SettingsEvent, cx| {
                     match event {
                         SettingsEvent::Wallpaper(i) => this.saved.wallpaper = *i,
+                        SettingsEvent::Reopen(on) => this.saved.reopen = *on,
                         SettingsEvent::Decoding => this.saved.software_decoding = video::SOFTWARE.load(Ordering::Relaxed),
                     }
                     this.save();
@@ -558,6 +678,7 @@ impl Desktop {
         let video = video.clone();
         self.remember(id);
         let win = self.windows.remove(index);
+        self.save_session();
         cx.notify();
         let (title, icon, key, package, inner) = (win.title.clone(), win.icon.clone(), win.key.clone(), win.package.clone(), win.bounds.size);
         let origin = window.bounds().origin + win.bounds.origin;
@@ -780,6 +901,7 @@ impl Desktop {
         } else {
             self.remember(id);
         }
+        self.save_session();
         self.snap = None;
         cx.notify();
     }

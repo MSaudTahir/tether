@@ -22,7 +22,10 @@ cargo run --release -- SERIAL  # picks a specific one
 
 - **Phones** in the sidebar, over USB or Wi-Fi, with what's in the way (allow USB debugging,
   offline). **Pair over Wi-Fi** pairs with a code and connects; **Tether settings** picks adb,
-  restarts it, downloads scrcpy and shows updates. When scrcpy is missing it offers to download it.
+  restarts it and downloads scrcpy.
+- **First run**: a short walkthrough gets scrcpy, picks an adb and helps connect a phone (Tether
+  settings can show it again). Tether's client only speaks scrcpy 5.0.1, so that's the version it
+  downloads, not the newest; if another one is in use it says so and offers the right one.
 - Each phone's page: **Open Desktop** (the Desktop mode, below), **Mirror screen** (the phone in
   a window of its own), and **Go wireless** over USB. Tabs:
   - Overview: model, Android, battery, screen, storage and memory; send or copy the clipboard,
@@ -72,7 +75,8 @@ decoding) are saved there in `gpui-desktop.json`.
   shape.
 - **Window handling**: windows open where that kind of window was last. Drag a caption to the left
   or right edge to fill that half of the screen, or to the top to maximise. Alt-Tab (Shift to go
-  back) switches windows.
+  back) switches windows. The windows open last time come back, one after another, where they were
+  (Settings ▸ Desktop turns that off). Popped-out windows and previews don't.
 - **Pop out**: the pop-out button in a phone window's caption moves it into a window of its own
   on the computer, and its laptop button puts it back on the desktop. The stream moves with it,
   so the app carries on where it was.
@@ -102,6 +106,8 @@ Icons are Tether's own vector glyphs (`src/icons.rs`).
 
 - In a phone window: click and drag to touch, scroll or two-finger swipe to scroll. Right click
   or Escape is Back, middle click is Home.
+- Two fingers: pinch on the trackpad, or Ctrl-drag (Option-drag on the Mac), which mirrors a second
+  finger through the middle of the screen, as in scrcpy.
 - Typing goes to the focused field; arrows, Enter, Backspace, Tab and Delete are sent as keys.
 - ⌘K all apps, ⌘E phone files, ⇧⌘E this computer's files, ⌘, Settings, ⌘W close, ⌘M minimise.
 
@@ -110,7 +116,7 @@ Icons are Tether's own vector glyphs (`src/icons.rs`).
 - The quick settings, what's playing and notifications are read over adb every few seconds, so
   changes made on the phone show up after a moment. Some toggles (Wi-Fi, mobile data, airplane
   mode) may be refused by some phones' adb.
-- No multi-touch. Rotation is only handled as a new frame size. Phone sound plays raw (not
+- Two fingers at most. Rotation is only handled as a new frame size. Phone sound plays raw (not
   compressed), which is fine over USB and good Wi-Fi.
 - Hardware decoding is macOS only; Windows (Media Foundation) and Linux (VA-API) decode in software,
   where each frame is uploaded as a new image.
