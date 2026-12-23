@@ -33,3 +33,6 @@ jobs:
           workspaces: core
       - run: cargo test --release
         working-directory: core
+      # Tether's own scrcpy client, used by the GPUI app.
+      - run: cargo test --release --features client
+        working-directory: core

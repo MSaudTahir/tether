@@ -36,6 +36,14 @@ objc2-core-foundation = { version = "=0.3.2", optional = true }
 [features]
 client = ["dep:openh264", "dep:objc2-core-video", "dep:objc2-core-foundation"]
 
+[[example]]
+name = "audio_probe"
+required-features = ["client"]
+
+[[example]]
+name = "client_probe"
+required-features = ["client"]
+
 [profile.release]
 lto = true
 strip = true
