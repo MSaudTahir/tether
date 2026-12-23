@@ -15,8 +15,10 @@ fn main() {
     let options = Options { max_size: 0, software, ..Default::default() };
     let start = Instant::now();
     let client = {
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
         let (gpu, rgba) = (gpu.clone(), rgba.clone());
         core.start_client(&device.serial, &options, move |event| match event {
+            #[cfg(target_os = "macos")]
             Event::Frame(Picture::Gpu(_)) => drop(gpu.fetch_add(1, Ordering::Relaxed)),
             Event::Frame(Picture::Rgba(_)) => drop(rgba.fetch_add(1, Ordering::Relaxed)),
             Event::Closed(reason) => eprintln!("closed: {reason:?}"),
